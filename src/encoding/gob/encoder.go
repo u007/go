@@ -117,6 +117,9 @@ func (enc *Encoder) sendActualType(w io.Writer, state *encoderState, ut *userTyp
 	// Now send the inner types
 	switch st := actual; st.Kind() {
 	case reflect.Struct:
+		if ut.externalEnc == 0 {
+			st = sentStruct(st)
+		}
 		for i := 0; i < st.NumField(); i++ {
 			if isExported(st.Field(i).Name) {
 				enc.sendType(w, state, st.Field(i).Type)

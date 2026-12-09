@@ -110,7 +110,41 @@ var filemap = map[string]action{
 		renameSelectorExprs(f, "syntax.Name->ast.Ident", "ident.Value->ident.Name", "ast.Pos->token.Pos") // must happen before renaming identifiers
 		renameIdents(f, "syntax->ast", "poser->positioner", "nopos->noposn")
 	},
-	"array.go":          nil,
+	"array.go": nil,
+	"enumwrite.go": func(f *ast.File) {
+		renameImportPath(f, `"cmd/compile/internal/syntax"->"go/ast"`)
+		renameIdents(f, "syntax->ast")
+	},
+	"strict_assign.go": nil,
+	"strict.go": func(f *ast.File) {
+		fixTokenPos(f)
+		insertImportPath(f, `"go/ast"`)
+		renameIdents(f, "syntax->ast", "poser->positioner")
+	},
+	"strict_facts.go": func(f *ast.File) {
+		fixTokenPos(f)
+		insertImportPath(f, `"go/ast"`)
+		renameSelectorExprs(f, "syntax.Name->ast.Ident", "syntax.Goto->token.GOTO",
+			"n.Value->n.Name", "fun.Value->fun.Name", "name.Value->name.Name", "e.Value->e.Name") // must happen before renaming identifiers
+		renameIdents(f, "syntax->ast")
+		renameSelectors(f, "ArgList->Args")
+		fixSelValue(f)
+	},
+	"strict_flow.go": func(f *ast.File) {
+		fixTokenPos(f)
+		insertImportPath(f, `"go/ast"`)
+		renameSelectorExprs(f, "syntax.Name->ast.Ident", "syntax.Goto->token.GOTO",
+			"syntax.Fallthrough->token.FALLTHROUGH", "name.Value->name.Name") // must happen before renaming identifiers
+		renameIdents(f, "syntax->ast")
+	},
+	"strict_zero.go": func(f *ast.File) {
+		fixTokenPos(f)
+		insertImportPath(f, `"go/ast"`)
+		renameSelectorExprs(f, "syntax.Name->ast.Ident", "syntax.IntLit->token.INT",
+			"key.Value->key.Name", "name.Value->name.Name") // must happen before renaming identifiers
+		renameIdents(f, "syntax->ast")
+		renameSelectors(f, "ElemList->Elts")
+	},
 	"api_predicates.go": nil,
 	"basic.go":          nil,
 	"boundedtype.go":    func(f *ast.File) { fixTokenPos(f); renameSelectors(f, "Trace->_Trace") },

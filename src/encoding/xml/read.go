@@ -9,6 +9,7 @@ import (
 	"encoding"
 	"errors"
 	"fmt"
+	"internal/enumtag"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -439,6 +440,9 @@ func (d *Decoder) unmarshal(val reflect.Value, start *StartElement) error {
 
 	case reflect.Struct:
 		typ := v.Type()
+		if variants, ok := enumtag.Variants(typ); ok {
+			return d.unmarshalEnum(v, variants, start)
+		}
 		if typ == nameType {
 			v.Set(reflect.ValueOf(start.Name))
 			break

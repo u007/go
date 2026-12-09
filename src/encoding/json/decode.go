@@ -226,6 +226,8 @@ type decodeState struct {
 	savedError            error
 	useNumber             bool
 	disallowUnknownFields bool
+	enumFmt               string // enum tag option of the struct field being decoded
+	enumDeferred          int    // enclosing enum values read after their tag
 }
 
 // readIndex returns the position of the last byte read.
@@ -398,7 +400,7 @@ func (d *decodeState) value(v reflect.Value) error {
 		d.rescanLiteral()
 
 		if v.IsValid() {
-			if err := d.literalStore(d.data[start:d.readIndex()], v, false); err != nil {
+			if err := d.literalStore(d.data[start:d.readIndex()], v, false, start); err != nil {
 				return err
 			}
 		}
@@ -525,6 +527,9 @@ func (d *decodeState) array(v reflect.Value) error {
 		return nil
 	}
 	v = pv
+	if et := enumTypeOf(v.Type()); et != nil {
+		return d.enumArray(et, v, d.enumFmt)
+	}
 
 	// Check type of target.
 	switch v.Kind() {
@@ -622,6 +627,9 @@ func (d *decodeState) object(v reflect.Value) error {
 		return nil
 	}
 	v = pv
+	if et := enumTypeOf(v.Type()); et != nil {
+		return d.enumObject(et, v, d.enumFmt)
+	}
 	t := v.Type()
 
 	// Decoding into nil interface? Switch to non-reflect code.
@@ -693,6 +701,8 @@ func (d *decodeState) object(v reflect.Value) error {
 		// Figure out field corresponding to key.
 		var subv reflect.Value
 		destring := false // whether the value is wrapped in a string to be decoded first
+		enumFmt := ""     // enum tag option of the field
+		var enumErr error // misuse of enumFmt
 
 		if v.Kind() == reflect.Map {
 			elemType := t.Elem()
@@ -710,6 +720,8 @@ func (d *decodeState) object(v reflect.Value) error {
 			if f != nil {
 				subv = v
 				destring = f.quoted
+				enumFmt = f.enumFmt
+				enumErr = enumFieldType(f.typ, f.enumFmt)
 				if d.errorContext == nil {
 					d.errorContext = new(errorContext)
 				}
@@ -760,18 +772,26 @@ func (d *decodeState) object(v reflect.Value) error {
 		if destring {
 			switch qv := d.valueQuoted().(type) {
 			case nil:
-				if err := d.literalStore(nullLiteral, subv, false); err != nil {
+				if err := d.literalStore(nullLiteral, subv, false, -1); err != nil {
 					return err
 				}
 			case string:
-				if err := d.literalStore([]byte(qv), subv, true); err != nil {
+				if err := d.literalStore([]byte(qv), subv, true, -1); err != nil {
 					return err
 				}
 			default:
 				d.saveError(fmt.Errorf("json: invalid use of ,string struct tag, trying to unmarshal unquoted value into %v", subv.Type()))
 			}
+		} else if enumErr != nil {
+			d.saveError(enumErr)
+			if err := d.value(reflect.Value{}); err != nil {
+				return err
+			}
 		} else {
-			if err := d.value(subv); err != nil {
+			d.enumFmt = enumFmt
+			err := d.value(subv)
+			d.enumFmt = ""
+			if err != nil {
 				return err
 			}
 		}
@@ -783,7 +803,7 @@ func (d *decodeState) object(v reflect.Value) error {
 			var kv reflect.Value
 			if reflect.PointerTo(kt).Implements(textUnmarshalerType) {
 				kv = reflect.New(kt)
-				if err := d.literalStore(item, kv, true); err != nil {
+				if err := d.literalStore(item, kv, true, -1); err != nil {
 					return err
 				}
 				kv = kv.Elem()
@@ -860,7 +880,7 @@ var numberType = reflect.TypeFor[Number]()
 // fromQuoted indicates whether this literal came from unwrapping a
 // string from the ",string" struct tag option. this is used only to
 // produce more helpful error messages.
-func (d *decodeState) literalStore(item []byte, v reflect.Value, fromQuoted bool) error {
+func (d *decodeState) literalStore(item []byte, v reflect.Value, fromQuoted bool, base int) error {
 	// Check for unmarshaler.
 	if len(item) == 0 {
 		// Empty string given.
@@ -899,6 +919,9 @@ func (d *decodeState) literalStore(item []byte, v reflect.Value, fromQuoted bool
 	}
 
 	v = pv
+	if et := enumTypeOf(v.Type()); et != nil {
+		return d.enumStore(et, item, v, d.enumFmt, base)
+	}
 
 	switch c := item[0]; c {
 	case 'n': // null

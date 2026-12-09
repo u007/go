@@ -92,18 +92,29 @@ func readCode(err Error) int {
 func checkExample(t *testing.T, example string) error {
 	t.Helper()
 	fset := token.NewFileSet()
-	if !strings.HasPrefix(example, "package") {
+	if !strings.HasPrefix(example, "package") && !strings.HasPrefix(example, "//go:strict") {
 		example = "package p\n\n" + example
 	}
 	file, err := parser.ParseFile(fset, "example.go", example, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A warning (NilWarning) reaches only the Error handler, so collect the
+	// first report there.
+	var first error
 	conf := Config{
 		FakeImportC: true,
 		Importer:    importer.Default(),
+		Error: func(err error) {
+			if first == nil {
+				first = err
+			}
+		},
 	}
 	_, err = conf.Check("example", fset, []*ast.File{file}, nil)
+	if err == nil {
+		err = first
+	}
 	return err
 }
 

@@ -19,6 +19,9 @@ import (
 // The result is in x.
 func (check *Checker) conversion(x *operand, T Type) {
 	constArg := x.mode() == constant_
+	// The mode and type of x change below, but the strict check needs the
+	// argument as it was.
+	arg := *x
 
 	var ok bool
 	var cause string
@@ -65,6 +68,11 @@ func (check *Checker) conversion(x *operand, T Type) {
 		} else {
 			check.errorf(x, InvalidConversion, "cannot convert %s to type %s", x, T)
 		}
+		x.invalidate()
+		return
+	}
+
+	if check.checkStrictTarget(&arg, T, InvalidConversion, "conversion") {
 		x.invalidate()
 		return
 	}
@@ -180,7 +188,7 @@ func (x *operand) convertibleTo(check *Checker, T Type, cause *string) bool {
 	// "V and T have identical underlying types if tags are ignored
 	// and V and T are not type parameters"
 	if IdenticalIgnoreTags(Vu, Tu) && Vp == nil && Tp == nil {
-		return true
+		return !enumMismatch(Vu, Tu, cause)
 	}
 
 	// "V and T are unnamed pointer types and their pointer base types
@@ -189,7 +197,7 @@ func (x *operand) convertibleTo(check *Checker, T Type, cause *string) bool {
 	if V, ok := V.(*Pointer); ok {
 		if T, ok := T.(*Pointer); ok {
 			if IdenticalIgnoreTags(V.base.Underlying(), T.base.Underlying()) && !isTypeParam(V.base) && !isTypeParam(T.base) {
-				return true
+				return !enumMismatch(V.base.Underlying(), T.base.Underlying(), cause)
 			}
 		}
 	}

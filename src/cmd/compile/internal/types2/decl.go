@@ -377,6 +377,7 @@ func (check *Checker) varDecl(obj *Var, lhs []*Var, typ, init syntax.Expr) {
 			// error reported before by arityMatch
 			obj.typ = Typ[Invalid]
 		}
+		check.strictPkgVarNoInit(obj)
 		return
 	}
 
@@ -686,6 +687,7 @@ func (check *Checker) funcDecl(obj *Func, decl *declInfo) {
 
 	fdecl := decl.fdecl
 	check.funcType(sig, fdecl.Recv, fdecl.TParamList, fdecl.Type)
+	check.strictNamedResults(fdecl.Type, sig.results)
 
 	if fdecl.Pragma != nil {
 		if p, ok := fdecl.Pragma.(interface{ Nointerface() bool }); ok && p.Nointerface() {
@@ -705,8 +707,11 @@ func (check *Checker) funcDecl(obj *Func, decl *declInfo) {
 	// function body must be type-checked after global declarations
 	// (functions implemented elsewhere have no body)
 	if !check.conf.IgnoreFuncBodies && fdecl.Body != nil {
-		check.later(func() {
+		b := check.declareBody(obj, sig, fdecl.Body, func() {
 			check.funcBody(decl, obj.name, sig, fdecl.Body, nil)
+		})
+		check.later(func() {
+			check.checkBody(b, false)
 		}).describef(obj, "func %s", obj.name)
 	}
 }
@@ -821,6 +826,12 @@ func (check *Checker) declStmt(list []syntax.Decl) {
 				}
 			}
 
+			if values == nil {
+				for _, obj := range lhs0 {
+					check.factsZeroVar(obj) // holds its zero value
+				}
+			}
+
 			// If we have no type, we must have values.
 			if s.Type == nil || values != nil {
 				check.arity(s.Pos(), s.NameList, values, false, false)
@@ -839,6 +850,7 @@ func (check *Checker) declStmt(list []syntax.Decl) {
 				// see constant declarations
 				check.declare(check.scope, name, lhs0[i], scopePos)
 			}
+			check.flowDeclare(s.Values != nil, lhs0)
 
 		case *syntax.TypeDecl:
 			obj := NewTypeName(s.Name.Pos(), pkg, s.Name.Value, nil)

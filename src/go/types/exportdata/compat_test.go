@@ -56,7 +56,9 @@ var producers = []struct {
 // supported producer emits them.
 //
 // TODO(adonovan): remove support for these versions from the decoder.
-var allowedVersions = []int{0, 1, 2, 3, 5}
+//
+// Version 7 adds function facts for //go:strict files; no released producer emits it yet.
+var allowedVersions = []int{0, 1, 2, 3, 5, 7}
 
 // TestCompatibility checks that Decode can read the export data written
 // by each supported producer (see producers), which is recorded in

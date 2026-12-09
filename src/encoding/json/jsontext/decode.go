@@ -92,6 +92,12 @@ type decoderState struct {
 	// We construct only the first error (which is the one which will be returned to the user)
 	// and use a zero-allocation placeholder for subsequent errors.
 	HasPriorErr bool
+
+	// EnumDeferred counts the enclosing adjacent enum values that the "json"
+	// package buffered because their "value" came before their "tag". It
+	// belongs to the decoder, not the options, so that a nested unmarshal on
+	// this decoder cannot reset it.
+	EnumDeferred int
 }
 
 // decodeBuffer is a buffer split into 4 segments:
@@ -160,6 +166,7 @@ func (d *Decoder) Reset(r io.Reader, opts ...Options) {
 
 func (d *decoderState) reset(b []byte, r io.Reader, opts ...Options) {
 	d.state.reset()
+	d.EnumDeferred = 0
 	d.decodeBuffer = decodeBuffer{buf: b, rd: r}
 	d.HasPriorErr = false
 	opts2 := jsonopts.Struct{} // avoid mutating d.Struct in case it is part of opts

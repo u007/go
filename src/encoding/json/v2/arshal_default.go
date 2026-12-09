@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"internal/enumtag"
 	"math"
 	"reflect"
 	"slices"
@@ -104,6 +105,9 @@ func makeDefaultMarshaler(t reflect.Type) *marshaler {
 	case reflect.Map:
 		return makeMapMarshaler(t)
 	case reflect.Struct:
+		if variants, ok := enumtag.Variants(t); ok {
+			return makeEnumMarshaler(t, variants)
+		}
 		return makeStructMarshaler(t)
 	case reflect.Slice:
 		fnc := makeSliceMarshaler(t)
@@ -141,6 +145,9 @@ func makeDefaultUnmarshaler(t reflect.Type) *unmarshaler {
 	case reflect.Map:
 		return makeMapUnmarshaler(t)
 	case reflect.Struct:
+		if variants, ok := enumtag.Variants(t); ok {
+			return makeEnumUnmarshaler(t, variants)
+		}
 		return makeStructUnmarshaler(t)
 	case reflect.Slice:
 		fnc := makeSliceUnmarshaler(t)
@@ -1433,7 +1440,7 @@ func makeStructMarshaler(t reflect.Type) *marshaler {
 			if f.string {
 				mo.Flags.Set(jsonflags.StringTag | 1)
 			}
-			if f.format != "" {
+			if f.usesFormat(mo.Flags) {
 				mo.Flags.Set(jsonflags.FormatTag | 1)
 				mo.Format = f.format
 			}
@@ -1624,7 +1631,7 @@ func makeStructUnmarshaler(t reflect.Type) *unmarshaler {
 				if f.string {
 					uo.Flags.Set(jsonflags.StringTag | 1)
 				}
-				if f.format != "" {
+				if f.usesFormat(uo.Flags) {
 					uo.Flags.Set(jsonflags.FormatTag | 1)
 					uo.Format = f.format
 				}
@@ -1678,6 +1685,9 @@ func isLegacyEmpty(v reflect.Value) bool {
 		return v.Len() == 0
 	case reflect.Pointer, reflect.Interface:
 		return v.IsNil()
+	case reflect.Struct:
+		// None, like a nil pointer.
+		return enumtag.IsNone(v)
 	}
 	return false
 }

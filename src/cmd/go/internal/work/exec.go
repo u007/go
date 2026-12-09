@@ -292,7 +292,7 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 	b.addPackageOrigin(h, p)
 
 	if p.Module != nil {
-		fmt.Fprintf(h, "go %s\n", p.Module.GoVersion)
+		fmt.Fprintf(h, "go %s strict %v\n", p.Module.GoVersion, p.Module.Strict)
 	}
 	fmt.Fprintf(h, "goos %s goarch %s\n", cfg.Goos, cfg.Goarch)
 	fmt.Fprintf(h, "import %q\n", p.ImportPath)
@@ -1561,7 +1561,9 @@ type vetConfig struct {
 	VetxOutput  string            // write vetx data to this output file
 	Stdout      string            // write stdout (JSON, unified diff) to this output file
 	GoVersion   string            // Go version for package
+	Strict      bool              // every file is checked as if it carried //go:strict
 	FixArchive  string            // write fixed files to this zip archive, if non-empty
+	GoRoot      string            // GOROOT of a standard package whose vetx data is computed; see unitchecker.Config
 }
 
 // exportConfig is the configuration passed to the export tool describing a single package.
@@ -1655,10 +1657,14 @@ func buildVetConfig(a *Action) (vcfg *vetConfig, objdir string) {
 	if a.needFix {
 		vcfg.FixArchive = a.Objdir + "vet.fix.zip"
 	}
+	if a.VetxOnly && p.Goroot {
+		vcfg.GoRoot = cfg.GOROOT
+	}
 	v := gover.Local()
 	if p.Module != nil {
 		v = cmp.Or(p.Module.GoVersion, gover.DefaultGoModVersion)
 		vcfg.Module = analysisModuleFromModulePublic(p.Module)
+		vcfg.Strict = p.Module.Strict
 	} else if p.Standard && gover.TestVersion != "" {
 		// Standard library packages belong to the real GOROOT toolchain,
 		// not a TESTGO_VERSION override used in toolchain-switching tests.

@@ -539,6 +539,7 @@ func newTypeObject(name string, ut *userTypeInfo, rt reflect.Type) (gobType, err
 		return st, nil
 
 	case reflect.Struct:
+		t = sentStruct(t)
 		st := newStructType(name)
 		types[rt] = st
 		idToTypeSlice[st.id()] = st

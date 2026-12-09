@@ -444,7 +444,8 @@ func ignoreUint8Array(i *decInstr, state *decoderState, value reflect.Value) {
 // decoder. It is executed with random access according to field number.
 type decEngine struct {
 	instr    []decInstr
-	numInstr int // the number of active instructions
+	numInstr int         // the number of active instructions
+	enum     *enumShadow // for an enum type: instr decodes enum.typ
 }
 
 // decodeSingle decodes a top-level value that is not a struct and stores it in value.
@@ -467,6 +468,11 @@ func (dec *Decoder) decodeSingle(engine *decEngine, value reflect.Value) {
 // This state cannot arise for decodeSingle, which is called directly
 // from the user's value, not from the innards of an engine.
 func (dec *Decoder) decodeStruct(engine *decEngine, value reflect.Value) {
+	enum := value
+	if engine.enum != nil {
+		// Decode the shadow, then check it and set the enum value.
+		value = reflect.New(engine.enum.typ).Elem()
+	}
 	state := dec.newDecoderState(&dec.buf)
 	defer dec.freeDecoderState(state)
 	state.fieldnum = -1
@@ -493,6 +499,9 @@ func (dec *Decoder) decodeStruct(engine *decEngine, value reflect.Value) {
 		}
 		instr.op(instr, state, field)
 		state.fieldnum = fieldnum
+	}
+	if engine.enum != nil {
+		engine.enum.set(enum, value)
 	}
 }
 
@@ -1147,6 +1156,10 @@ func (dec *Decoder) compileDec(remoteId typeId, ut *userTypeInfo) (engine *decEn
 	if srt.Kind() != reflect.Struct || ut.externalDec != 0 {
 		return dec.compileSingle(remoteId, ut)
 	}
+	enum := enumShadowOf(rt)
+	if enum != nil {
+		srt = enum.typ
+	}
 	var wireStruct *structType
 	// Builtin types can come from global pool; the rest must be defined by the decoder.
 	// Also we know we're decoding a struct now, so the client must have sent one.
@@ -1162,7 +1175,7 @@ func (dec *Decoder) compileDec(remoteId typeId, ut *userTypeInfo) (engine *decEn
 	if wireStruct == nil {
 		errorf("type mismatch in decoder: want struct type %s; got non-struct", rt)
 	}
-	engine = new(decEngine)
+	engine = &decEngine{enum: enum}
 	engine.instr = make([]decInstr, len(wireStruct.Field))
 	seen := make(map[reflect.Type]*decOp)
 	// Loop over the fields of the wire type.

@@ -882,9 +882,12 @@ func (p *iexporter) doDecl(obj types.Object) {
 		}
 
 		// Function.
-		if sig.TypeParams().Len() == 0 {
+		switch {
+		case sig.TypeParams().Len() == 0:
 			w.tag(funcTag)
-		} else {
+		case types.IsStrict(sig):
+			w.tag(strictFuncTag) // only packages with strict generic functions use this tag
+		default:
 			w.tag(genericFuncTag)
 		}
 		w.pos(obj.Pos())
@@ -899,6 +902,9 @@ func (p *iexporter) doDecl(obj types.Object) {
 			w.tparamList(obj.Name(), tparams, obj.Pkg())
 		}
 		w.signature(sig)
+		if w.p.version >= iexportVersionFuncFacts {
+			w.funcFacts(obj)
+		}
 
 	case *types.Const:
 		w.tag(constTag)
@@ -996,6 +1002,9 @@ func (p *iexporter) doDecl(obj types.Object) {
 			}
 			w.param(sig.Recv())
 			w.signature(sig)
+			if w.p.version >= iexportVersionFuncFacts {
+				w.funcFacts(m)
+			}
 		}
 
 	default:
@@ -1007,6 +1016,17 @@ func (p *iexporter) doDecl(obj types.Object) {
 
 func (w *exportWriter) tag(tag byte) {
 	w.data.WriteByte(tag)
+}
+
+// funcFacts writes the facts of fn and the positions of its dereferences (see
+// types.FuncFacts and types.FuncDerefs).
+func (w *exportWriter) funcFacts(fn *types.Func) {
+	w.uint64(types.FuncFacts(fn))
+	derefs := types.FuncDerefs(fn)
+	w.uint64(uint64(len(derefs)))
+	for _, pos := range derefs {
+		w.pos(pos)
+	}
 }
 
 func (w *exportWriter) pos(pos token.Pos) {
@@ -1166,6 +1186,9 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
 			w.p.indent--
 			w.p.trace("=> %s", t)
 		}()
+	}
+	if types.IsStrict(t) {
+		w.startType(strictType) // only packages with strict types use this tag
 	}
 	switch t := t.(type) {
 	case *types.Alias:

@@ -268,7 +268,7 @@ func makeStructFields(root reflect.Type) (fs structFields, serr *SemanticError) 
 				namesIndex[f.name] = i
 				f.id = len(allFields)
 				allFields = append(allFields, f)
-				if f.format != "" && fs.errUnsupportedFormat == nil {
+				if f.format != "" && !f.enumFormat && fs.errUnsupportedFormat == nil {
 					fs.errUnsupportedFormat = &SemanticError{GoType: t, Err: fmt.Errorf("Go struct field %s has unsupported `format` tag option", sf.Name)}
 				}
 			}
@@ -415,6 +415,7 @@ type fieldOptions struct {
 	omitempty      bool
 	string         bool
 	format         string
+	enumFormat     bool // format is an enum option: adjacent or nullable
 }
 
 // parseFieldOptions parses the `json` tag in a Go struct field as
@@ -509,6 +510,10 @@ func parseFieldOptions(sf reflect.StructField) (out fieldOptions, ignored bool, 
 			err = cmp.Or(err, fmt.Errorf("Go struct field %s has `format` tag option that was not specified last", sf.Name))
 		case strings.HasPrefix(rawOpt, "'") && strings.TrimFunc(opt, isLetterOrDigit) == "":
 			err = cmp.Or(err, fmt.Errorf("Go struct field %s has unnecessarily quoted appearance of `%s` tag option; specify `%s` instead", sf.Name, rawOpt, opt))
+		case out.enumFormat && opt != "format" && opt != enumAdjacent && opt != enumNullable:
+			// An enum format is a format, so an ordinary option after it is
+			// an error. A second format is reported by its own case instead.
+			err = cmp.Or(err, fmt.Errorf("Go struct field %s has `format` tag option that was not specified last", sf.Name))
 		}
 		switch opt {
 		case "case":
@@ -558,14 +563,25 @@ func parseFieldOptions(sf reflect.StructField) (out fieldOptions, ignored bool, 
 				break
 			}
 			tag = tag[n:]
+			if out.format != "" {
+				err = cmp.Or(err, fmt.Errorf("Go struct field %s has more than one format tag option", sf.Name))
+			}
 			out.format = opt
 			wasFormat = true
+		case enumAdjacent, enumNullable:
+			// Enum formats; the enum marshalers read them as a format.
+			if out.format != "" {
+				err = cmp.Or(err, fmt.Errorf("Go struct field %s has more than one format tag option", sf.Name))
+				opt = out.format + "," + opt // invalid for every type, also when err is ignored (v1)
+			}
+			out.format = opt
+			out.enumFormat = true
 		default:
 			// Reject keys that resemble one of the supported options.
 			// This catches invalid mutants such as "omitEmpty" or "omit_empty".
 			normOpt := strings.ReplaceAll(strings.ToLower(opt), "_", "")
 			switch normOpt {
-			case "case", "embed", "omitzero", "omitempty", "string", "format":
+			case "case", "embed", "omitzero", "omitempty", "string", "format", "adjacent", "nullable":
 				err = cmp.Or(err, fmt.Errorf("Go struct field %s has invalid appearance of `%s` tag option; specify `%s` instead", sf.Name, opt, normOpt))
 			}
 

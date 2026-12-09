@@ -98,7 +98,7 @@ func (check *Checker) _Append(z *operand, call *syntax.CallExpr) {
 		// check arguments by creating custom signature
 		sig = makeSig(x.typ(), x.typ(), NewSlice(E)) // []E required for variadic signature
 		sig.variadic = true
-		check.arguments(call, sig, nil, nil, args, nil) // discard result (we know the result type)
+		check.arguments(nil, call, sig, nil, nil, args, nil, nil) // discard result (we know the result type)
 		// ok to continue even if check.arguments reported errors
 	}
 
@@ -143,6 +143,7 @@ func (check *Checker) _CapLen(z *operand, call *syntax.CallExpr, isLen bool, nam
 		// the expression s does not contain channel receives or
 		// function calls; in this case s is not evaluated."
 		if !check.hasCallOrRecv {
+			check.factsUneval(call)
 			z.mode_ = constant_
 			if t.len >= 0 {
 				z.val = constant.MakeInt64(t.len)
@@ -224,6 +225,7 @@ func (check *Checker) _Clear(z *operand, call *syntax.CallExpr) {
 	}) {
 		return
 	}
+	check.factsZero(x)
 
 	z.mode_ = novalue
 	if check.recordTypes() {
@@ -421,6 +423,10 @@ func (check *Checker) _Copy(z *operand, call *syntax.CallExpr) {
 			check.errorf(x, InvalidCopy, "invalid copy: arguments %s and %s have different element types %s and %s", x, y, dstE, srcE)
 			return
 		}
+		if check.inStrictFile(call.Pos()) && check.strictLost(srcE, dstE) {
+			check.errorf(y, InvalidCopy, "strict: cannot copy %s into %s: source elements of type %s are nullable", y, x, srcE)
+			return
+		}
 	}
 
 	z.mode_ = value
@@ -587,6 +593,7 @@ func (check *Checker) _Make(z *operand, call *syntax.CallExpr) {
 		check.use(argList[1:]...)
 		return
 	}
+	check.strictMake(call, u)
 
 	var min int // minimum number of arguments
 	switch u.(type) {
@@ -727,6 +734,7 @@ func (check *Checker) _New(z *operand, call *syntax.CallExpr) {
 	case typexpr:
 		// new(T)
 		check.validVarType(arg, x.typ())
+		check.strictNew(call, x.typ())
 	default:
 		// new(expr)
 		if x.isUntyped() {
@@ -743,7 +751,43 @@ func (check *Checker) _New(z *operand, call *syntax.CallExpr) {
 
 	T := x.typ()
 	z.mode_ = value
-	z.typ_ = NewPointer(T)
+	z.typ_ = check.newPointerAt(call.Pos(), T)
+	if check.recordTypes() {
+		check.recordBuiltinType(call.Fun, makeSig(z.typ(), T))
+	}
+}
+
+// Some(x) Option[T], where T is the type of x. Some(nil) and Some(None) are
+// errors: they have no type.
+func (check *Checker) _Some(z *operand, call *syntax.CallExpr) {
+	if !check.argCount(call, len(call.ArgList), 1, false) {
+		return
+	}
+
+	x := new(operand)
+	check.expr(nil, x, call.ArgList[0])
+	check.exclude(x, 1<<novalue|1<<builtin|1<<typexpr)
+	if !x.isValid() {
+		return
+	}
+	check.assignment(x, nil, "argument to Some")
+	if !x.isValid() {
+		return
+	}
+	if !isTyped(x.typ()) {
+		check.errorf(x, UntypedNilUse, "use of untyped nil in %s", "argument to Some")
+		return
+	}
+
+	T := x.typ()
+	if x.nonNull {
+		// A narrowed variable is proven non-nil, so the payload has the strict form.
+		if s := strictForm(T, true); s != nil {
+			T = s
+		}
+	}
+	z.mode_ = value
+	z.typ_ = check.instance(call.Pos(), universeOption.Type().(*Named), []Type{T}, nil, check.context())
 	if check.recordTypes() {
 		check.recordBuiltinType(call.Fun, makeSig(z.typ(), T))
 	}
@@ -825,6 +869,8 @@ func (check *Checker) _Real(z *operand, call *syntax.CallExpr) {
 
 // recover() interface{}
 func (check *Checker) _Recover(z *operand, call *syntax.CallExpr) {
+	check.strictRecover(call)
+	check.factsRecover()
 	if _, _, ok := check.argn(call, 0); !ok {
 		return
 	}
@@ -863,6 +909,7 @@ func (check *Checker) _Add(z *operand, call *syntax.CallExpr) {
 
 // unsafe.Alignof(x T) uintptr
 func (check *Checker) _Alignof(z *operand, call *syntax.CallExpr) {
+	defer check.factsUneval(call) // the argument is not evaluated
 	x, _, ok := check.argn(call, 1)
 	if !ok {
 		return
@@ -888,6 +935,7 @@ func (check *Checker) _Alignof(z *operand, call *syntax.CallExpr) {
 
 // unsafe.Offsetof(x T) uintptr, where x must be a selector
 func (check *Checker) _Offsetof(z *operand, call *syntax.CallExpr) {
+	defer check.factsUneval(call) // the argument is not evaluated
 	if !check.argCount(call, len(call.ArgList), 1, false) {
 		check.use(call.ArgList...)
 		return
@@ -936,7 +984,7 @@ func (check *Checker) _Offsetof(z *operand, call *syntax.CallExpr) {
 		if x.mode() == variable || indirect {
 			mode = variable
 		}
-		check.record(&operand{mode, selx, obj.Type(), nil, 0})
+		check.record(&operand{mode, selx, obj.Type(), nil, 0, false})
 	}
 
 	// The field offset is considered a variable even if the field is declared before
@@ -963,6 +1011,7 @@ func (check *Checker) _Offsetof(z *operand, call *syntax.CallExpr) {
 
 // unsafe.Sizeof(x T) uintptr
 func (check *Checker) _Sizeof(z *operand, call *syntax.CallExpr) {
+	defer check.factsUneval(call) // the argument is not evaluated
 	x, _, ok := check.argn(call, 1)
 	if !ok {
 		return

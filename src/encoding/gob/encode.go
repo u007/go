@@ -269,6 +269,7 @@ func encStructTerminator(i *encInstr, state *encoderState, v reflect.Value) {
 // data, typically a struct. It is executed top to bottom, walking the struct.
 type encEngine struct {
 	instr []encInstr
+	enum  *enumShadow // for an enum type: instr encodes enum.typ
 }
 
 const singletonField = 0
@@ -306,6 +307,9 @@ func (enc *Encoder) encodeSingle(b *encBuffer, engine *encEngine, value reflect.
 func (enc *Encoder) encodeStruct(b *encBuffer, engine *encEngine, value reflect.Value) {
 	if !valid(value) {
 		return
+	}
+	if engine.enum != nil {
+		value = engine.enum.shadow(value)
 	}
 	state := enc.newEncoderState(b)
 	defer enc.freeEncoderState(state)
@@ -602,6 +606,9 @@ func compileEnc(info *typeInfo, ut *userTypeInfo, building map[*typeInfo]*encEng
 		rt = ut.user
 	}
 	if ut.externalEnc == 0 && srt.Kind() == reflect.Struct {
+		if engine.enum = enumShadowOf(srt); engine.enum != nil {
+			srt = engine.enum.typ
+		}
 		for fieldNum, wireFieldNum := 0, 0; fieldNum < srt.NumField(); fieldNum++ {
 			f := srt.Field(fieldNum)
 			if !isSent(&f) {

@@ -43,6 +43,7 @@ type environment struct {
 	errpos        positioner             // if set, identifier position of a constant with inherited initializer
 	inTParamList  bool                   // set if inside a type parameter list
 	sig           *Signature             // function signature if inside a function; nil otherwise
+	declSig       *Signature             // signature of the declared function whose body contains the current function; see declSigOf
 	isPanic       map[*ast.CallExpr]bool // set of panic call expressions (used for termination check)
 	hasLabel      bool                   // set if a function makes use of labels (only ~1% of functions); unused outside functions
 	hasCallOrRecv bool                   // set if an expression contains a function call or channel receive operation
@@ -143,15 +144,35 @@ type Checker struct {
 	// information collected during type-checking of a set of package files
 	// (initialized by Files, valid only for the duration of check.Files;
 	// maps and lists are allocated on demand)
-	files         []*ast.File               // package files
-	versions      map[*ast.File]string      // maps files to goVersion strings (each file has an entry); shared with Info.FileVersions if present; may be unaltered Config.GoVersion
-	imports       []*PkgName                // list of imported packages
-	dotImportMap  map[dotImportKey]*PkgName // maps dot-imported objects to the package they were dot-imported through
-	brokenAliases map[*TypeName]bool        // set of aliases with broken (not yet determined) types
-	unionTypeSets map[*Union]*_TypeSet      // computed type sets for union types
-	usedVars      map[*Var]bool             // set of used variables
-	usedPkgNames  map[*PkgName]bool         // set of used package names
-	mono          monoGraph                 // graph for detecting non-monomorphizable instantiation loops
+	files          []*ast.File               // package files
+	versions       map[*ast.File]string      // maps files to goVersion strings (each file has an entry); shared with Info.FileVersions if present; may be unaltered Config.GoVersion
+	strictFiles    map[*token.File]bool      // files with a //go:strict directive; see inStrictFile
+	flowProofs     map[*Var]bool             // whether the value last assigned to a variable is proven non-nil; see flowProve
+	flow           *flowState                // flow facts of the current function body; nil if not tracked; see strict_flow.go
+	bodies         map[*Signature]*bodyFacts // facts recorded for the bodies of declared functions, by signature; see strict_facts.go
+	zeroVars       map[*Var]*zeroVar         // local variables declared without a value; see factsZeroVar
+	fnVars         map[*Var]*fnVar           // what the bindings of variables of function type prove; see fnVar
+	resultOf       map[ast.Expr]factDep      // the callee fn and result index j of the operands of a call with several results that have function type; see quietFn
+	backCall       *ast.CallExpr             // the call of the assignment backTo = backCall(...) being checked; see keepsZeroed
+	backTo         ast.Expr
+	checked        []*bodyFacts              // the bodies that checkBody checked, in order
+	methodBodies   map[string][]*bodyFacts   // the bodies of declared methods, by name; see checkBody
+	stale          bool                      // a body was checked before the bodies it calls; see completeFacts
+	funcUses       map[*ast.Ident]*Func      // identifiers that denote a function or method; see callee
+	funcRecvs      map[*ast.Ident]Type       // the type of x in a method value x.m, by m; see factsRecv
+	noReturnCalls  map[*ast.CallExpr]bool    // call statements that never return; set once their body is checked, see noReturnFact
+	enumDecls      map[*ast.File][]ast.Decl  // enum constructors and tag constants per file, declared with the file's declarations; see enumConstructorDecls
+	enumExhaustive map[*ast.SwitchStmt]bool  // enum switches that list every variant and so need no default clause
+	enumFields     map[ast.Expr]*enumRef     // selector and index expressions that denote a field of an enum type, or storage inside one; see noteEnumField
+	strictLHS      ast.Expr                  // the assignment target being evaluated by lhsVar; a map index equal to it is a write, not a read
+	strictUsed     map[ast.Expr]bool         // operands that strictUse has checked, with its result: an operand that is evaluated twice (x.f += 1) is reported once
+	imports        []*PkgName                // list of imported packages
+	dotImportMap   map[dotImportKey]*PkgName // maps dot-imported objects to the package they were dot-imported through
+	brokenAliases  map[*TypeName]bool        // set of aliases with broken (not yet determined) types
+	unionTypeSets  map[*Union]*_TypeSet      // computed type sets for union types
+	usedVars       map[*Var]bool             // set of used variables
+	usedPkgNames   map[*PkgName]bool         // set of used package names
+	mono           monoGraph                 // graph for detecting non-monomorphizable instantiation loops
 
 	firstErr   error                 // first error encountered
 	methods    map[*TypeName][]*Func // maps package scope type names to associated non-blank (non-interface) methods
@@ -270,6 +291,7 @@ func (check *Checker) initFiles(files []*ast.File) {
 	// TODO(gri): what determines which fields are zeroed out here, vs at the end
 	// of checkFiles?
 	check.files = nil
+	check.strictFiles = nil
 	check.imports = nil
 	check.dotImportMap = nil
 
@@ -353,6 +375,13 @@ func (check *Checker) initFiles(files []*ast.File) {
 			}
 		}
 		versions[file] = v
+
+		if file.Strict {
+			if check.strictFiles == nil {
+				check.strictFiles = make(map[*token.File]bool)
+			}
+			check.strictFiles[check.fset.File(file.FileStart)] = true
+		}
 	}
 }
 
@@ -435,6 +464,9 @@ func (check *Checker) checkFiles(files []*ast.File) {
 		}
 	}
 
+	print("== enum constructors ==")
+	check.enumDecls = enumConstructorDecls(files)
+
 	print("== initFiles ==")
 	check.initFiles(files)
 
@@ -452,6 +484,9 @@ func (check *Checker) checkFiles(files []*ast.File) {
 
 	print("== processDelayed ==")
 	check.processDelayed(0) // incl. all functions
+
+	print("== computeFacts ==")
+	check.computeFacts()
 
 	print("== cleanup ==")
 	check.cleanup()

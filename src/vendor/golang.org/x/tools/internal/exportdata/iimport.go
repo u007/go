@@ -54,9 +54,10 @@ const (
 	iexportVersionRationalFloats = 4 // allow float constants to be represented as multiprecision rationals
 	iexportVersionShallowFlag    = 5 // header records deep/shallow mode
 	iexportVersionFullPos        = 6 // both modes use posV3 and a file table, which records //line info
-	iexportVersion               = iexportVersionFullPos
+	iexportVersionFuncFacts      = 7 // function facts for //go:strict files (see types.FuncFacts); vet fact files and go list -export
+	iexportVersion               = iexportVersionFuncFacts
 
-	iexportVersionCurrent = 6
+	iexportVersionCurrent = 7
 )
 
 type ident struct {
@@ -96,6 +97,7 @@ const (
 	unionType
 	aliasType
 	externalType // shallow mode only
+	strictType // prefix: the pointer, signature, or interface type that follows was written in a //go:strict file
 )
 
 // Object tags
@@ -103,6 +105,7 @@ const (
 	varTag          = 'V'
 	funcTag         = 'F'
 	genericFuncTag  = 'G'
+	strictFuncTag   = 'S' // a generic function declared in a //go:strict file
 	constTag        = 'C'
 	aliasTag        = 'A'
 	genericAliasTag = 'B'
@@ -132,11 +135,11 @@ func iimportCommon(fset *token.FileSet, getPackages func([]PackageRef) ([]*types
 
 	version = int64(r.uint64())
 	switch version {
-	case iexportVersionFullPos, iexportVersionShallowFlag, iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
+	case iexportVersionFuncFacts, iexportVersionFullPos, iexportVersionShallowFlag, iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
 		// known version
 	default:
 		// unknown version
-		if version > iexportVersionFullPos {
+		if version > iexportVersionFuncFacts {
 			errorf("unstable iexport format version %d, just rebuild compiler and std library", version)
 		} else {
 			errorf("unknown iexport format version %d", version)
@@ -574,13 +577,20 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 
 		r.declare(types.NewConst(pos, pkg, name, typ, val))
 
-	case funcTag, genericFuncTag:
+	case funcTag, genericFuncTag, strictFuncTag:
 		var tparams []*types.TypeParam
-		if tag == genericFuncTag {
+		if tag != funcTag {
 			tparams = r.tparamList()
 		}
 		sig := r.signature(pkg, nil, nil, tparams)
-		r.declare(types.NewFunc(pos, pkg, name, sig))
+		if tag == strictFuncTag {
+			types.MarkStrict(sig)
+		}
+		fn := types.NewFunc(pos, pkg, name, sig)
+		if r.p.version >= iexportVersionFuncFacts {
+			r.funcFacts(fn)
+		}
+		r.declare(fn)
 
 	case typeTag, genericTypeTag:
 		// Types can be recursive. We need to setup a stub
@@ -629,7 +639,11 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 					}
 				}
 				msig := r.signature(pkg, recv, rparams, tpars)
-				named.AddMethod(types.NewFunc(mpos, pkg, mname, msig))
+				m := types.NewFunc(mpos, pkg, mname, msig)
+				if r.p.version >= iexportVersionFuncFacts {
+					r.funcFacts(m)
+				}
+				named.AddMethod(m)
 			}
 		}
 
@@ -846,6 +860,17 @@ func (r *importReader) qualifiedIdent() (*types.Package, string) {
 	return pkg, name
 }
 
+// funcFacts reads the facts of fn and the positions of its dereferences (see
+// types.FuncFacts and types.FuncDerefs).
+func (r *importReader) funcFacts(fn *types.Func) {
+	facts := r.uint64()
+	derefs := make([]token.Pos, r.uint64())
+	for i := range derefs {
+		derefs[i] = r.pos()
+	}
+	types.SetFuncFacts(fn, facts, derefs)
+}
+
 func (r *importReader) pos() token.Pos {
 	if r.p.version >= iexportVersionFullPos {
 		return r.posV3()
@@ -931,6 +956,10 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 		pkg, name := r.qualifiedIdent()
 		r.p.doDecl(pkg, name)
 		return pkg.Scope().Lookup(name).(*types.TypeName).Type()
+	case strictType:
+		t := r.doType(base)
+		types.MarkStrict(t)
+		return t
 	case pointerType:
 		return types.NewPointer(r.typ())
 	case sliceType:

@@ -343,6 +343,22 @@ func (e *encodeState) error(err error) {
 	panic(jsonError{err})
 }
 
+// isOptionType reports whether t is the predeclared Option type.
+func isOptionType(t reflect.Type) bool {
+	et := enumTypeOf(t)
+	return et != nil && et.option
+}
+
+// isEmpty reports whether the field is empty for omitempty. Whether the field
+// is an Option is precomputed in typeFields, so the common path does not load
+// the enum cache.
+func (f *field) isEmpty(v reflect.Value) bool {
+	if f.enumOption {
+		return v.Field(0).Uint() == 0
+	}
+	return isEmptyValue(v)
+}
+
 func isEmptyValue(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
@@ -446,6 +462,9 @@ func newTypeEncoder(t reflect.Type, allowAddr bool) encoderFunc {
 	case reflect.Interface:
 		return interfaceEncoder
 	case reflect.Struct:
+		if et := enumTypeOf(t); et != nil {
+			return newEnumEncoder(t, et, "")
+		}
 		return newStructEncoder(t)
 	case reflect.Map:
 		return newMapEncoder(t)
@@ -726,7 +745,7 @@ FieldLoop:
 			fv = fv.Field(i)
 		}
 
-		if (f.omitEmpty && isEmptyValue(fv)) ||
+		if (f.omitEmpty && f.isEmpty(fv)) ||
 			(f.omitZero && (f.isZero == nil && fv.IsZero() || (f.isZero != nil && f.isZero(fv)))) {
 			continue
 		}
@@ -1067,13 +1086,15 @@ type field struct {
 	nameNonEsc  string // `"` + name + `":`
 	nameEscHTML string // `"` + HTMLEscape(name) + `":`
 
-	tag       bool
-	index     []int
-	typ       reflect.Type
-	omitEmpty bool
-	omitZero  bool
-	isZero    func(reflect.Value) bool
-	quoted    bool
+	tag        bool
+	index      []int
+	typ        reflect.Type
+	omitEmpty  bool
+	omitZero   bool
+	isZero     func(reflect.Value) bool
+	quoted     bool
+	enumFmt    string // enum tag option: adjacent or nullable
+	enumOption bool   // the field's type is an Option enum
 
 	encoder encoderFunc
 }
@@ -1167,13 +1188,15 @@ func typeFields(t reflect.Type) structFields {
 						name = sf.Name
 					}
 					field := field{
-						name:      name,
-						tag:       tagged,
-						index:     index,
-						typ:       ft,
-						omitEmpty: opts.Contains("omitempty"),
-						omitZero:  opts.Contains("omitzero"),
-						quoted:    quoted,
+						name:       name,
+						tag:        tagged,
+						index:      index,
+						typ:        ft,
+						omitEmpty:  opts.Contains("omitempty"),
+						omitZero:   opts.Contains("omitzero"),
+						quoted:     quoted,
+						enumFmt:    enumTagOption(opts),
+						enumOption: isOptionType(sf.Type),
 					}
 					field.nameBytes = []byte(field.name)
 
@@ -1291,6 +1314,9 @@ func typeFields(t reflect.Type) structFields {
 	for i := range fields {
 		f := &fields[i]
 		f.encoder = typeEncoder(typeByIndex(t, f.index))
+		if f.enumFmt != "" {
+			f.encoder = enumFieldEncoder(typeByIndex(t, f.index), f.enumFmt, f.encoder)
+		}
 	}
 	exactNameIndex := make(map[string]*field, len(fields))
 	foldedNameIndex := make(map[string]*field, len(fields))

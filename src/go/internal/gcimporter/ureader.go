@@ -168,6 +168,17 @@ func (r *reader) pos() token.Pos {
 	return r.p.fake.pos(posBase, int(line), int(col))
 }
 
+// funcFacts reads the facts of fn and the positions of its dereferences (see
+// types.FuncFacts and types.FuncDerefs).
+func (r *reader) funcFacts(fn *types.Func) {
+	facts := r.Uint64()
+	derefs := make([]token.Pos, r.Len())
+	for i := range derefs {
+		derefs[i] = r.pos()
+	}
+	types.SetFuncFacts(fn, facts, derefs)
+}
+
 func (r *reader) posBase() string {
 	return r.p.posBaseIdx(r.Reloc(pkgbits.SectionPosBase))
 }
@@ -326,6 +337,10 @@ func (r *reader) doTyp() (res types.Type) {
 		return types.NewChan(dir, r.typ())
 	case pkgbits.TypeMap:
 		return types.NewMap(r.typ(), r.typ())
+	case pkgbits.TypeStrict:
+		t := r.doTyp()
+		types.MarkStrict(t)
+		return t
 	case pkgbits.TypePointer:
 		return types.NewPointer(r.typ())
 	case pkgbits.TypeSignature:
@@ -523,7 +538,13 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
 			}
 			tparams := r.typeParamNames(false)
 			sig := r.signature(nil, nil, tparams)
-			declare(types.NewFunc(pos, objPkg, objName, sig))
+			_ = r.pos() // declaration
+			if r.Bool() {
+				types.MarkStrict(sig)
+			}
+			fn := types.NewFunc(pos, objPkg, objName, sig)
+			r.funcFacts(fn)
+			declare(fn)
 
 		case pkgbits.ObjType:
 			pos := r.pos()
@@ -576,7 +597,8 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
 				var methods []indexedMethod
 
 				// ordinary methods
-				for range r.Len() {
+				ordinary := r.Len()
+				for range ordinary {
 					idx, m := r.method()
 					methods = append(methods, indexedMethod{idx, m})
 				}
@@ -602,9 +624,23 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
 					}
 					tparams := r.typeParamNames(false)
 					sig := r.signature(recv, rtparams, tparams)
+					fn := types.NewFunc(pos, pkg, name, sig)
+					// The rest of the record, as for a function: the declaration,
+					// whether its file is strict, and its facts.
+					_ = r.pos()
+					if r.Bool() {
+						types.MarkStrict(sig)
+					}
+					r.funcFacts(fn)
 
 					pr.retireReader(r)
-					methods = append(methods, indexedMethod{methodIdx, types.NewFunc(pos, pkg, name, sig)})
+					methods = append(methods, indexedMethod{methodIdx, fn})
+				}
+
+				// Last: the facts of the ordinary methods, which come first
+				// (see types.FuncFacts).
+				for i := range ordinary {
+					r.funcFacts(methods[i].fn)
 				}
 
 				if r.Version().Has(pkgbits.PreserveMethodOrder) {

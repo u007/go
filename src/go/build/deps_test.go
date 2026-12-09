@@ -227,8 +227,13 @@ var depsRules = `
 	arena, strconv, unicode
 	< reflect;
 
+	reflect
+	< internal/enumtag;
+
 	os, reflect
-	< internal/fmtsort
+	< internal/fmtsort;
+
+	internal/fmtsort, internal/enumtag
 	< fmt;
 
 	OS, fmt

@@ -162,6 +162,12 @@ func (check *Checker) recordUse(id *syntax.Name, obj Object) {
 	if m := check.Uses; m != nil {
 		m[id] = obj
 	}
+	if fn, _ := obj.(*Func); fn != nil {
+		if check.funcUses == nil {
+			check.funcUses = make(map[*syntax.Name]*Func)
+		}
+		check.funcUses[id] = fn
+	}
 }
 
 func (check *Checker) recordImplicit(node syntax.Node, obj Object) {
@@ -175,6 +181,12 @@ func (check *Checker) recordImplicit(node syntax.Node, obj Object) {
 func (check *Checker) recordSelection(x *syntax.SelectorExpr, kind SelectionKind, recv Type, obj Object, index []int, indirect bool) {
 	assert(obj != nil && (recv == nil || len(index) > 0))
 	check.recordUse(x.Sel, obj)
+	if _, ok := obj.(*Func); ok && kind == MethodVal {
+		if check.funcRecvs == nil {
+			check.funcRecvs = make(map[*syntax.Name]Type)
+		}
+		check.funcRecvs[x.Sel] = recv
+	}
 	if m := check.Selections; m != nil {
 		m[x] = &Selection{int8(kind), indirect, recv, obj, index}
 	}

@@ -136,6 +136,11 @@ func (check *Checker) unary(x *operand, e *syntax.Operation) {
 	op := e.Op
 	switch op {
 	case syntax.And:
+		check.factsAddr(e.X)
+		if check.enumWrite(e.X, "take address of", UnaddressableOperand) {
+			x.invalidate()
+			return
+		}
 		// spec: "As an exception to the addressability
 		// requirement x may also be a composite literal."
 		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable {
@@ -144,12 +149,18 @@ func (check *Checker) unary(x *operand, e *syntax.Operation) {
 			return
 		}
 		x.mode_ = value
-		x.typ_ = &Pointer{base: x.typ()}
+		x.typ_ = check.newPointerAt(e.Pos(), x.typ())
 		return
 
 	case syntax.Recv:
 		// We cannot receive a value with an incomplete type; make sure it's complete.
 		if elem := check.chanElem(x, x, true); elem != nil && check.isComplete(elem) {
+			// A receive from a closed channel yields the zero value of elem.
+			if check.inStrictFile(e.Pos()) && check.isZeroUnsafe(elem) {
+				check.errorf(e, InvalidReceive, "strict: cannot receive from %s: a closed channel yields the zero value of %s", x.expr, elem)
+				x.invalidate()
+				return
+			}
 			x.mode_ = commaok
 			x.typ_ = elem
 			check.hasCallOrRecv = true
@@ -394,7 +405,7 @@ func (check *Checker) updateExprType(x syntax.Expr, typ Type, final bool) {
 	// an expression is not representable in the new type (was go.dev/issue/82087).
 	if _, isParen := x.(*syntax.ParenExpr); !isParen && old.val != nil {
 		// If x is a constant, it must be representable as a value of typ.
-		c := operand{old.mode, x, old.typ, old.val, 0}
+		c := operand{old.mode, x, old.typ, old.val, 0, false}
 		check.convertUntyped(&c, typ)
 		if !c.isValid() {
 			check.recordTypeAndValue(x, invalid, Typ[Invalid], nil)
@@ -436,6 +447,13 @@ func (check *Checker) implicitTypeAndValue(x *operand, target Type) (Type, const
 
 	if x.isNil() {
 		assert(x.isUntyped())
+		// None has the type of an Option target; nil is not an Option.
+		if isNone(x) != isOption(target) {
+			return nil, nil, InvalidUntypedConversion
+		}
+		if isNone(x) {
+			return target, nil, 0
+		}
 		if hasNil(target) {
 			if isTypes2 {
 				return target, nil, 0
@@ -817,13 +835,20 @@ func isUntypedCompLit(e syntax.Expr) bool {
 	return lit != nil && lit.Type == nil
 }
 
+// needsTarget reports whether e takes its type from its target: an untyped
+// composite literal or a call of an enum constructor (see enumCtorCall).
+func (check *Checker) needsTarget(e syntax.Expr) bool {
+	return isUntypedCompLit(e) || check.enumCtorCall(e)
+}
+
 // If e != nil, it must be the binary expression; it may be nil for non-constant expressions
 // (when invoked for an assignment operation where the binary expression is implicit).
 func (check *Checker) binary(x *operand, e syntax.Expr, lhs, rhs syntax.Expr, op syntax.Operator) {
 	var y operand
 	if isComparison(op) {
-		if l := isUntypedCompLit(lhs); l != isUntypedCompLit(rhs) {
+		if l := check.needsTarget(lhs); l != check.needsTarget(rhs) {
 			// we have a direction to flow the target type for a composite literal
+			// or an enum constructor
 			var T *target
 			if l {
 				// {} == cl
@@ -845,7 +870,7 @@ func (check *Checker) binary(x *operand, e syntax.Expr, lhs, rhs syntax.Expr, op
 	}
 
 	check.expr(nil, x, lhs)
-	check.expr(nil, &y, rhs)
+	check.flowRight(&y, lhs, rhs, op == syntax.AndAnd, op == syntax.OrOr)
 checked:
 
 	if !x.isValid() {
@@ -1028,6 +1053,15 @@ func (check *Checker) rawExpr(T *target, x *operand, e syntax.Expr, allowGeneric
 
 	kind := check.exprInternal(T, x, e)
 
+	// nonNull is only set for an identifier (Rule 2) and a call (see callExpr).
+	// Any other expression yields a new value, so it must not carry a non-nil
+	// proof from its operands.
+	switch syntax.Unparen(e).(type) {
+	case *syntax.Name, *syntax.CallExpr:
+	default:
+		x.nonNull = false
+	}
+
 	if !allowGeneric {
 		check.nonGeneric(T, x)
 	}
@@ -1074,6 +1108,8 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 	// (was go.dev/issue/5770)
 	x.invalidate()
 	x.typ_ = Typ[Invalid]
+	// callers reuse operands, so a proof from an earlier expression must not leak
+	x.nonNull = false
 
 	switch e := e.(type) {
 	case nil:
@@ -1168,7 +1204,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 		}
 		check.typeAssertion(e, x, T, false)
 		x.mode_ = commaok
-		x.typ_ = T
+		x.typ_ = check.strictAssertType(e.Type, T)
 
 	case *syntax.TypeSwitchGuard:
 		// x.(type) expressions are handled explicitly in type switches
@@ -1177,7 +1213,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 		goto Error
 
 	case *syntax.CallExpr:
-		return check.callExpr(x, e)
+		return check.callExpr(T, x, e)
 
 	case *syntax.ListExpr:
 		// catch-all for unexpected expression lists
@@ -1215,8 +1251,10 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 					goto Error
 				case typexpr:
 					check.validVarType(e.X, x.typ())
-					x.typ_ = &Pointer{base: x.typ()}
+					x.typ_ = check.newPointerAt(e.Pos(), x.typ())
 				default:
+					check.strictUse(x)
+					check.factsDeref(x)
 					var base Type
 					if !underIs(x.typ(), func(u Type) bool {
 						p, _ := u.(*Pointer)
@@ -1330,18 +1368,33 @@ func (check *Checker) genericExpr(T *target, x *operand, e syntax.Expr) {
 // expression, the result is a two-element list containing the value
 // of e, and an untyped bool value or an error value, respectively.
 // If an error occurred, list[0] is not valid.
-func (check *Checker) multiExpr(e syntax.Expr, allowCommaOk bool) (list []*operand, commaOk bool) {
+func (check *Checker) multiExpr(T *target, e syntax.Expr, allowCommaOk bool) (list []*operand, commaOk bool) {
 	var x operand
-	check.rawExpr(nil, &x, e, false)
+	check.rawExpr(T, &x, e, false)
 	check.exclude(&x, 1<<novalue|1<<builtin|1<<typexpr)
 
 	if t, ok := x.typ().(*Tuple); ok && x.isValid() {
 		// multiple values
 		list = make([]*operand, t.Len())
+		var fn *Func     // the called function, if e is a call
+		var facts uint64 // its facts
+		if call, _ := syntax.Unparen(e).(*syntax.CallExpr); call != nil {
+			if fn = check.callee(call); fn != nil {
+				facts = FuncFacts(fn)
+			}
+		}
 		for i, v := range t.vars {
 			// create a dummy expression (in place of e) for better error messages
 			dummy := newIdent(startPos(e), nth(i+1, "function result"))
 			list[i] = &operand{mode_: value, expr: dummy, typ_: v.typ}
+			// A result that the function never leaves nil has a non-nil value.
+			list[i].nonNull = i < maxFactResults && facts&(factResult<<i) != 0
+			if _, ok := v.typ.Underlying().(*Signature); ok && fn != nil && i < maxFactResults {
+				if check.resultOf == nil {
+					check.resultOf = make(map[syntax.Expr]factDep)
+				}
+				check.resultOf[dummy] = factDep{j: i, fn: fn}
+			}
 		}
 		return
 	}

@@ -7,6 +7,7 @@ package importer
 import (
 	"go/build"
 	"go/token"
+	"go/types"
 	"internal/testenv"
 	"io"
 	"os"
@@ -92,4 +93,29 @@ func TestForCompiler(t *testing.T) {
 			t.Fatalf("Path() = %q, want %q", pkg.Path(), "math/bigger")
 		}
 	})
+}
+
+// TestFuncFacts checks that the facts of functions (see types.FuncFacts)
+// reach go/types through the export data of "go list -export".
+func TestFuncFacts(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+
+	imp := ForCompiler(token.NewFileSet(), "gc", nil)
+	for _, test := range []struct{ pkg, name string }{
+		{"errors", "New"},        // result is never nil
+		{"slices", "Delete"},     // generic; may zero elements of its parameter
+		{"slices", "DeleteFunc"}, // generic
+	} {
+		pkg, err := imp.Import(test.pkg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fn, ok := pkg.Scope().Lookup(test.name).(*types.Func)
+		if !ok {
+			t.Fatalf("%s.%s is not a function", test.pkg, test.name)
+		}
+		if types.FuncFacts(fn) == 0 {
+			t.Errorf("FuncFacts(%s.%s) = 0, want nonzero", test.pkg, test.name)
+		}
+	}
 }

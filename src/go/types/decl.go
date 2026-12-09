@@ -453,6 +453,7 @@ func (check *Checker) varDecl(obj *Var, lhs []*Var, typ, init ast.Expr) {
 			// error reported before by arityMatch
 			obj.typ = Typ[Invalid]
 		}
+		check.strictPkgVarNoInit(obj)
 		return
 	}
 
@@ -771,6 +772,7 @@ func (check *Checker) funcDecl(obj *Func, decl *declInfo) {
 
 	fdecl := decl.fdecl
 	check.funcType(sig, fdecl.Recv, fdecl.Type)
+	check.strictNamedResults(fdecl.Type, sig.results)
 
 	// types2 handles go:nointerface pragma here by setting obj.nointerface.
 	// go/types currently doesn't handle pragmas.
@@ -787,8 +789,11 @@ func (check *Checker) funcDecl(obj *Func, decl *declInfo) {
 	// function body must be type-checked after global declarations
 	// (functions implemented elsewhere have no body)
 	if !check.conf.IgnoreFuncBodies && fdecl.Body != nil {
-		check.later(func() {
+		b := check.declareBody(obj, sig, fdecl.Body, func() {
 			check.funcBody(decl, obj.name, sig, fdecl.Body, nil)
+		})
+		check.later(func() {
+			check.checkBody(b, false)
 		}).describef(obj, "func %s", obj.name)
 	}
 }
@@ -877,6 +882,12 @@ func (check *Checker) declStmt(d ast.Decl) {
 				check.use(d.spec.Values[len(d.spec.Names):]...)
 			}
 
+			if len(d.spec.Values) == 0 {
+				for _, obj := range lhs0 {
+					check.factsZeroVar(obj) // holds its zero value
+				}
+			}
+
 			// process function literals in init expressions before scope changes
 			check.processDelayed(top)
 
@@ -887,6 +898,7 @@ func (check *Checker) declStmt(d ast.Decl) {
 				// see constant declarations
 				check.declare(check.scope, name, lhs0[i], scopePos)
 			}
+			check.flowDeclare(d.spec.Values != nil, lhs0)
 
 		case typeDecl:
 			obj := NewTypeName(d.spec.Name.Pos(), pkg, d.spec.Name.Name, nil)

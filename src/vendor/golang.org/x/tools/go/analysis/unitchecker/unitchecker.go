@@ -79,11 +79,14 @@ import (
 	"sync"
 	"time"
 
+	typeserrors "internal/types/errors"
+
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/internal/analysisflags"
 	"golang.org/x/tools/internal/analysis/driverutil"
 	"golang.org/x/tools/internal/exportdata"
 	"golang.org/x/tools/internal/facts"
+	"golang.org/x/tools/internal/typesinternal"
 )
 
 // A Config describes a compilation unit to be analyzed.
@@ -109,6 +112,15 @@ type Config struct {
 	// such as "go1.21.0". It determines which language features
 	// the type checker permits.
 	GoVersion string
+
+	// Strict reports that every file of the unit is checked as if
+	// it carried a //go:strict directive.
+	Strict bool
+
+	// GoRoot, if set on a VetxOnly unit, is the GOROOT directory: the
+	// files of the unit below it are named "$GOROOT/..." in positions
+	// (as cmd/compile does), which fact files record for other units.
+	GoRoot string
 
 	// GoFiles are the names of the Go source files of the unit.
 	// They are parsed and type-checked, and are reported to each
@@ -381,10 +393,22 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 	// Load, parse, typecheck.
 	var files []*ast.File
 	for _, name := range cfg.GoFiles {
-		f, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
+		var src any // nil: ParseFile reads the file
+		if cfg.VetxOnly && cfg.GoRoot != "" {
+			if rel, err := filepath.Rel(cfg.GoRoot, name); err == nil && filepath.IsLocal(rel) {
+				text, err := os.ReadFile(name)
+				if err != nil {
+					return nil, err
+				}
+				src = text
+				name = "$GOROOT/" + filepath.ToSlash(rel)
+			}
+		}
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 		if err != nil {
 			return nil, err
 		}
+		f.Strict = f.Strict || cfg.Strict && !f.NoStrict
 		files = append(files, f)
 	}
 
@@ -418,6 +442,15 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 		Importer:  importer,
 		Sizes:     types.SizesFor("gc", build.Default.GOARCH),
 		GoVersion: cfg.GoVersion,
+		// Print warnings of //go:strict files without failing; Check still
+		// returns the first error, which ends the run as before.
+		Error: func(err error) {
+			if terr, ok := err.(types.Error); ok && !cfg.VetxOnly {
+				if code, _, _, ok := typesinternal.ErrorCodeStartEnd(terr); ok && int(code) == int(typeserrors.NilWarning) {
+					fmt.Fprintf(os.Stderr, "%s\n", terr)
+				}
+			}
+		},
 	}
 	info := &types.Info{
 		Types:        make(map[ast.Expr]types.TypeAndValue),

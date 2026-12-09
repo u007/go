@@ -9,6 +9,7 @@ package types2
 import (
 	"cmd/compile/internal/syntax"
 	. "internal/types/errors"
+	"slices"
 	"strings"
 )
 
@@ -148,6 +149,7 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 	inst := check.instance(pos, typ, targs, nil, check.context()).(*Signature)
 	assert(inst.TypeParams().Len() == 0) // signature is not generic anymore
 	check.recordInstance(expr, targs, inst)
+	inst = check.strictInstanceResults(pos, expr, typ, targs, inst)
 	assert(len(xlist) <= len(targs))
 
 	// verify instantiation lazily (was go.dev/issue/50450)
@@ -169,7 +171,7 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 	return inst
 }
 
-func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
+func (check *Checker) callExpr(T *target, x *operand, call *syntax.CallExpr) exprKind {
 	var inst *syntax.IndexExpr // function instantiation, if any
 	if iexpr, _ := call.Fun.(*syntax.IndexExpr); iexpr != nil {
 		if check.indexExpr(x, iexpr) {
@@ -247,6 +249,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		} else {
 			fdesc.builtin(check, x, call)
 		}
+		x.nonNull = false
 		x.expr = call
 		// a non-constant result implies a function call or receive
 		if x.isValid() && x.mode() != constant_ {
@@ -258,6 +261,10 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	// ordinary function/method call
 	// signature may be generic
 	cgocall := x.mode() == cgofunc
+	if x.mode() == variable { // a method value or a function call result is never nil
+		check.strictUse(x)
+		check.factsDeref(x)
+	}
 
 	// If the operand type is a type parameter, all types in its type set
 	// must have a common underlying type, which must be a signature.
@@ -320,15 +327,35 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 
 	// evaluate arguments
 	targetAt := func(i int) *target {
-		// A target type must be fully known; it cannot be parameterized by the function's type parameters
-		// (type inference comes afterwards). go.dev/issue/#83529
-		if t := sig.argType(i); t != nil && (sig.tparams == nil || !isParameterized(sig.tparams.list(), t)) {
-			return newTarget(t, "function parameter")
+		T := newTarget(sig.argType(i), "function parameter")
+		if T != nil && sig.TypeParams().Len() > 0 && isParameterized(sig.TypeParams().list(), T.typ) {
+			T.foreign = true
+		}
+		return T
+	}
+	// An argument whose target mentions the type parameters of sig, and that
+	// needs its target (see enumCtorCall), is evaluated after inference.
+	var later []int
+	if sig.TypeParams().Len() > 0 && !hasDots(call) {
+		for i, e := range call.ArgList {
+			if T := targetAt(i); T != nil && T.foreign && check.enumCtorCall(e) {
+				later = append(later, i)
+			}
+		}
+	}
+	// A foreign target is only for deciding what to evaluate later; go.dev/issue/#83529
+	own := func(i int) *target {
+		if T := targetAt(i); T != nil && !T.foreign {
+			return T
 		}
 		return nil
 	}
-	args, atargs := check.genericExprList(targetAt, call.ArgList)
-	sig = check.arguments(call, sig, targs, xlist, args, atargs)
+	args, atargs := check.genericExprList(own, later, call.ArgList)
+	sig = check.arguments(T, call, sig, targs, xlist, args, atargs, later)
+	fn := check.callee(call)
+	if fn != nil {
+		check.factsArgs(call, fn, sig, args)
+	}
 
 	if wasGeneric && sig.TypeParams().Len() == 0 {
 		// update the recorded type of call.Fun to its instantiated type
@@ -359,6 +386,8 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	}
 	x.expr = call
 	check.hasCallOrRecv = true
+	// A call of a function whose result is never nil has a non-nil value.
+	x.nonNull = sig.results.Len() == 1 && fn != nil && FuncFacts(fn)&factResult != 0
 
 	// if type inference failed, a parameterized result must be invalidated
 	// (operands cannot have a parameterized type)
@@ -373,7 +402,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 // A single-element expression list may evaluate to multiple operands.
 func (check *Checker) exprList(elist []syntax.Expr) (xlist []*operand) {
 	if n := len(elist); n == 1 {
-		xlist, _ = check.multiExpr(elist[0], false)
+		xlist, _ = check.multiExpr(nil, elist[0], false)
 	} else if n > 1 {
 		// multiple (possibly invalid) values
 		xlist = make([]*operand, n)
@@ -394,7 +423,7 @@ func (check *Checker) exprList(elist []syntax.Expr) (xlist []*operand) {
 // elements do not exist (targsList is nil) or the elements are nil.
 // For each partially instantiated generic function operand, the corresponding
 // targsList elements are the operand's partial type arguments.
-func (check *Checker) genericExprList(targetAt func(int) *target, elist []syntax.Expr) (resList []*operand, targsList [][]Type) {
+func (check *Checker) genericExprList(targetAt func(int) *target, later []int, elist []syntax.Expr) (resList []*operand, targsList [][]Type) {
 	if debug {
 		defer func() {
 			// type arguments must only exist for partially instantiated functions
@@ -421,7 +450,11 @@ func (check *Checker) genericExprList(targetAt func(int) *target, elist []syntax
 		// single value (possibly a partially instantiated function), or a multi-valued expression
 		e := elist[0]
 		var x operand
-		if inst, _ := e.(*syntax.IndexExpr); inst != nil && check.indexExpr(&x, inst) {
+		if len(later) > 0 {
+			// x is evaluated by Checker.arguments.
+			x.expr = e
+			resList = []*operand{&x}
+		} else if inst, _ := e.(*syntax.IndexExpr); inst != nil && check.indexExpr(&x, inst) {
 			// x is a generic function.
 			targs := check.funcInst(nil, x.Pos(), &x, inst, infer)
 			if targs != nil {
@@ -456,7 +489,10 @@ func (check *Checker) genericExprList(targetAt func(int) *target, elist []syntax
 		targsList = make([][]Type, n)
 		for i, e := range elist {
 			var x operand
-			if inst, _ := e.(*syntax.IndexExpr); inst != nil && check.indexExpr(&x, inst) {
+			if slices.Contains(later, i) {
+				// x is evaluated by Checker.arguments.
+				x.expr = e
+			} else if inst, _ := e.(*syntax.IndexExpr); inst != nil && check.indexExpr(&x, inst) {
 				// x is a generic function.
 				targs := check.funcInst(nil, x.Pos(), &x, inst, infer)
 				if targs != nil {
@@ -491,8 +527,17 @@ func (check *Checker) genericExprList(targetAt func(int) *target, elist []syntax
 // functions are instantiated as necessary.
 // The result signature is the (possibly adjusted and instantiated) function signature.
 // If an error occurred, the result signature is the incoming sig.
-func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []Type, xlist []syntax.Expr, args []*operand, atargs [][]Type) (rsig *Signature) {
+func (check *Checker) arguments(T *target, call *syntax.CallExpr, sig *Signature, targs []Type, xlist []syntax.Expr, args []*operand, atargs [][]Type, later []int) (rsig *Signature) {
 	rsig = sig
+
+	// The arguments in later are not evaluated yet. After inference they are
+	// evaluated with the instantiated parameter types as targets. If the call
+	// fails before that, they are evaluated without targets, as before.
+	defer func() {
+		for _, i := range later {
+			check.expr(nil, args[i], call.ArgList[i])
+		}
+	}()
 
 	// Function call argument/parameter count requirements
 	//
@@ -594,6 +639,7 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 		for len(targs) < len(tparams) {
 			targs = append(targs, nil)
 		}
+		check.enumCtorTargs(check.callee(call), sig, targs, T)
 	}
 	assert(len(tparams) == len(targs))
 
@@ -643,8 +689,24 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 	// infer missing type arguments of callee and function arguments
 	if len(tparams) > 0 {
 		err := check.newError(CannotInferTypeArgs)
-		targs = check.infer(call.Pos(), tparams, targs, sigParams, args, false, err)
+		iparams, iargs := sigParams, args
+		if len(later) > 0 {
+			var vars []*Var
+			iargs = nil
+			for i, a := range args {
+				if !slices.Contains(later, i) {
+					vars = append(vars, sigParams.vars[i])
+					iargs = append(iargs, a)
+				}
+			}
+			iparams = NewTuple(vars...)
+		}
+		targs = check.infer(call.Pos(), tparams, targs, iparams, iargs, false, err)
 		if targs == nil {
+			if len(later) > 0 {
+				// The arguments in later report why they cannot be inferred.
+				return
+			}
 			// TODO(gri) If infer inferred the first targs[:n], consider instantiating
 			//           the call signature for better error messages/gopls behavior.
 			//           Perhaps instantiate as much as we can, also for arguments.
@@ -681,6 +743,11 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 		}
 	}
 
+	for _, i := range later {
+		check.expr(newTarget(sigParams.vars[i].typ, "function parameter"), args[i], call.ArgList[i])
+	}
+	later = nil // evaluated
+
 	// check arguments
 	if len(args) > 0 {
 		context := check.sprintf("argument to %s", call.Fun)
@@ -709,6 +776,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		obj      Object
 		index    []int
 		indirect bool
+		pkg      *Package // the package that selects the field or method
 	)
 
 	sel := e.Sel.Value
@@ -791,7 +859,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				}
 			case *Func:
 				x.mode_ = funcMode
-				x.typ_ = exp.typ
+				x.typ_ = check.strictFuncValue(e.Sel.Pos(), exp.typ)
 				if pkg.cgo && strings.HasPrefix(exp.name, "_Cmacro_") {
 					x.mode_ = value
 					x.typ_ = x.typ().(*Signature).results.vars[0].typ
@@ -844,7 +912,12 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		goto Error
 	}
 
-	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false)
+	pkg = check.pkg
+	if isEnumTmp(e.X) {
+		// An enum switch reads the fields of its enum, which may be imported.
+		pkg = x.typ().Underlying().(*Struct).fields[0].pkg
+	}
+	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, pkg, sel, false)
 	if obj == nil {
 		// Don't report another error if the underlying type was invalid (go.dev/issue/49541).
 		if !isValid(x.typ().Underlying()) {
@@ -878,6 +951,14 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	}
 	// obj != nil
 
+	// A method with a pointer receiver on a variable takes its address and
+	// does not read it, so the variable need not be proven non-nil.
+	if f, _ := obj.(*Func); f == nil || !check.addrRecv(x, index, f) {
+		if check.strictUse(x) {
+			goto Error
+		}
+	}
+
 	switch obj := obj.(type) {
 	case *Var:
 		if x.mode() == typexpr {
@@ -887,12 +968,21 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 
 		// field value
 		check.recordSelection(e, FieldVal, x.typ(), obj, index, indirect)
+		T := x.typ()
+		check.noteEnumField(e, e.X, T, index, obj, indirect, x.mode() == variable)
+		if _, ok := T.Underlying().(*Pointer); ok {
+			check.factsDeref(x)
+		}
 		if x.mode() == variable || indirect {
 			x.mode_ = variable
 		} else {
 			x.mode_ = value
 		}
 		x.typ_ = obj.typ
+		// A selector that is an assignment target is a write, not a read.
+		if syntax.Expr(e) != check.strictLHS && !isEnumTmp(e.X) && check.strictPayloadRead(x, T, index, obj) {
+			goto Error
+		}
 
 	case *Func:
 		check.objDecl(obj) // ensure fully set-up signature
@@ -937,13 +1027,31 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				params:   NewTuple(params...),
 				results:  sig.results,
 				variadic: sig.variadic,
+				strict:   check.inStrictFile(e.Pos()),
 			}
 		} else {
 			// method value
 
+			// A pointer receiver is passed to a strict parameter, so it must
+			// be proven non-nil.
+			if check.strictRecv(x, index, obj) {
+				goto Error
+			}
+
 			// TODO(gri) If we needed to take into account the receiver's
 			// addressability, should we report the type &(x.typ) instead?
 			check.recordSelection(e, MethodVal, x.typ(), obj, index, indirect)
+			// A method with a pointer receiver on a variable takes its address.
+			if recv := obj.Signature().recv; recv != nil && isPointer(recv.typ) && !isPointer(x.typ()) && !indirect && x.mode() == variable {
+				if check.enumWrite(e.X, "take address of", UnaddressableOperand) {
+					goto Error
+				}
+			}
+			if IsInterface(x.typ()) && !isTypeParam(x.typ()) {
+				check.factsDeref(x) // a method value of a nil interface panics
+			} else if isPointer(x.typ()) && (len(index) > 1 || !isPointer(obj.Signature().recv.typ)) {
+				check.factsDeref(x) // so does one that loads *x: a value receiver, or a promoted method
+			}
 
 			x.mode_ = value
 
@@ -951,6 +1059,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 			sig := *obj.typ.(*Signature)
 			sig.recvold = sig.recv
 			sig.recv = nil
+			sig.strict = check.inStrictFile(e.Pos())
 			x.typ_ = &sig
 		}
 
@@ -1029,4 +1138,57 @@ func (check *Checker) use1(e syntax.Expr, lhs bool) bool {
 		check.rawExpr(nil, &x, e, true)
 	}
 	return x.isValid()
+}
+
+// enumCtorCall reports whether e is a call, without type arguments, of the
+// constructor of a generic enum type that needs its target (see
+// enumCtorNeedsTarget). The callee is looked up, not evaluated, so the caller
+// can find the target first.
+func (check *Checker) enumCtorCall(e syntax.Expr) bool {
+	call, _ := syntax.Unparen(e).(*syntax.CallExpr)
+	if call == nil {
+		return false
+	}
+	var obj Object
+	switch f := syntax.Unparen(call.Fun).(type) {
+	case *syntax.Name:
+		obj = check.lookup(f.Value)
+	case *syntax.SelectorExpr:
+		if x, _ := f.X.(*syntax.Name); x != nil && isExported(f.Sel.Value) {
+			if pkg, _ := check.lookup(x.Value).(*PkgName); pkg != nil {
+				obj = pkg.imported.scope.Lookup(f.Sel.Value)
+			}
+		}
+	}
+	fn, _ := obj.(*Func)
+	if fn == nil {
+		return false
+	}
+	if fn.typ == nil {
+		// Declare only the constructor of an enum of this package early, not
+		// any other function that happens to have an underscore in its name.
+		if !check.isEnumCtorName(fn) {
+			return false
+		}
+		check.objDecl(fn)
+	}
+	return enumCtorNeedsTarget(fn)
+}
+
+// isEnumCtorName reports whether the undeclared package-level function fn is
+// named Type_Variant for an enum type declared in its package.
+func (check *Checker) isEnumCtorName(fn *Func) bool {
+	for i := 0; i < len(fn.name); i++ {
+		if fn.name[i] != '_' {
+			continue
+		}
+		if tn, _ := fn.parent.Lookup(fn.name[:i]).(*TypeName); tn != nil {
+			if d := check.objMap[tn]; d != nil && d.tdecl != nil {
+				if _, ok := d.tdecl.Type.(*syntax.EnumType); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

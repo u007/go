@@ -5,6 +5,7 @@
 package fmt
 
 import (
+	"internal/enumtag"
 	"internal/fmtsort"
 	"io"
 	"os"
@@ -824,6 +825,9 @@ func (p *pp) printValue(value reflect.Value, verb rune, depth int) {
 			p.buf.writeByte(']')
 		}
 	case reflect.Struct:
+		if verb == 'v' && !p.fmt.sharpV && f.NumField() > 0 && p.printEnum(f, verb, depth) {
+			return
+		}
 		if p.fmt.sharpV {
 			p.buf.writeString(f.Type().String())
 		}
@@ -920,6 +924,29 @@ func (p *pp) printValue(value reflect.Value, verb rune, depth int) {
 	default:
 		p.unknownType(f)
 	}
+}
+
+// printEnum prints f as Variant or Variant(payload, ...) if f is a tagged
+// enum (see internal/enumtag). It reports whether it printed anything. A tag
+// value out of range or a malformed tag string reports false, so a corrupt
+// value falls back to the ordinary (honest) struct output.
+func (p *pp) printEnum(f reflect.Value, verb rune, depth int) bool {
+	v, ok := enumtag.Lookup(f)
+	if !ok {
+		return false
+	}
+	p.buf.writeString(v.Name)
+	if v.N > 0 {
+		p.buf.writeByte('(')
+		for j := 0; j < v.N; j++ {
+			if j > 0 {
+				p.buf.writeString(commaSpaceString)
+			}
+			p.printValue(getField(f, v.First+j), verb, depth+1)
+		}
+		p.buf.writeByte(')')
+	}
+	return true
 }
 
 // intFromArg gets the argNumth element of a. On return, isInt reports whether the argument has integer type.

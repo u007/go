@@ -111,6 +111,8 @@ func (check *Checker) assignment(x *operand, T Type, context string) {
 			check.errorf(x, code, "cannot use %s as %s value in %s", x, T, context)
 		}
 		x.invalidate()
+	} else if check.checkStrictTarget(x, T, IncompatibleAssign, context) {
+		x.invalidate()
 	}
 }
 
@@ -174,6 +176,9 @@ func (check *Checker) initVar(lhs *Var, x *operand, context string) {
 		lhs.typ = typ
 	}
 
+	check.flowProve(lhs, x)
+	check.factsBind(lhs, x)
+	check.factsWrite(lhs, x)
 	check.assignment(x, lhs.typ, context)
 }
 
@@ -209,13 +214,20 @@ func (check *Checker) lhsVar(lhs syntax.Expr) Type {
 	}
 
 	var x operand
+	prevLHS := check.strictLHS
+	check.strictLHS = syntax.Unparen(lhs)
 	check.expr(nil, &x, lhs)
+	check.strictLHS = prevLHS
 
 	if v != nil {
 		check.usedVars[v] = v_used // restore v.used
 	}
 
 	if !x.isValid() || !isValid(x.typ()) {
+		return Typ[Invalid]
+	}
+
+	if check.enumWrite(lhs, "assign to", UnassignableOperand) {
 		return Typ[Invalid]
 	}
 
@@ -273,6 +285,10 @@ func (check *Checker) assignVar(lhs, rhs syntax.Expr, x *operand, context string
 	if T == nil && context == "assignment" {
 		context = "assignment to _ identifier"
 	}
+	check.flowProve(check.flowVar(lhs), x)
+	check.factsBind(check.flowVar(lhs), x)
+	check.factsWrite(check.flowVar(lhs), x)
+	check.factsStore(lhs, x)
 	check.assignment(x, T, context)
 }
 
@@ -410,6 +426,9 @@ func (check *Checker) initVars(lhs []*Var, orig_rhs []syntax.Expr, returnStmt sy
 				desc = "result variable"
 			}
 			check.expr(newTarget(lhs.typ, desc), &x, orig_rhs[i])
+			if returnStmt != nil {
+				check.factsResult(i, 0, &x, orig_rhs[i], lhs.typ)
+			}
 			check.initVar(lhs, &x, context)
 		}
 		return
@@ -436,10 +455,19 @@ func (check *Checker) initVars(lhs []*Var, orig_rhs []syntax.Expr, returnStmt sy
 		return
 	}
 
-	rhs, commaOk := check.multiExpr(orig_rhs[0], l == 2 && returnStmt == nil)
+	// A single result has a target, which can supply the type arguments of a
+	// generic enum constructor (see enumCtorTargs).
+	var T *target
+	if l == 1 {
+		T = newTarget(lhs[0].typ, lhs[0].name)
+	}
+	rhs, commaOk := check.multiExpr(T, orig_rhs[0], l == 2 && returnStmt == nil)
 	r = len(rhs)
 	if l == r {
 		for i, lhs := range lhs {
+			if returnStmt != nil {
+				check.factsResult(i, i, rhs[i], orig_rhs[0], lhs.typ)
+			}
 			check.initVar(lhs, rhs[i], context)
 		}
 		// Only record comma-ok expression if both initializations succeeded
@@ -484,9 +512,15 @@ func (check *Checker) assignVars(lhs, orig_rhs []syntax.Expr) {
 		_, isCall = syntax.Unparen(orig_rhs[0]).(*syntax.CallExpr)
 	}
 
+	if l == 1 && isCall {
+		check.backCall, check.backTo = syntax.Unparen(orig_rhs[0]).(*syntax.CallExpr), lhs[0]
+	}
+
 	// If we have a n:n mapping from lhs variable to rhs expression,
 	// each value can be assigned to its corresponding variable.
-	if l == r && !isCall {
+	// An enum constructor that needs its target is a single value, so it
+	// is checked like that, with the lhs type as its target.
+	if l == r && (!isCall || check.enumCtorCall(orig_rhs[0])) {
 		for i, lhs := range lhs {
 			check.assignVar(lhs, orig_rhs[i], nil, context)
 		}
@@ -505,7 +539,7 @@ func (check *Checker) assignVars(lhs, orig_rhs []syntax.Expr) {
 		return
 	}
 
-	rhs, commaOk := check.multiExpr(orig_rhs[0], l == 2)
+	rhs, commaOk := check.multiExpr(nil, orig_rhs[0], l == 2)
 	r = len(rhs)
 	if l == r {
 		for i, lhs := range lhs {

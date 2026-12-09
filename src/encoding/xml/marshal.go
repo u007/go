@@ -10,6 +10,7 @@ import (
 	"encoding"
 	"errors"
 	"fmt"
+	"internal/enumtag"
 	"io"
 	"reflect"
 	"strconv"
@@ -443,6 +444,9 @@ func (p *printer) marshalValue(val reflect.Value, finfo *fieldInfo, startTemplat
 		}
 		val = val.Elem()
 	}
+	if enumtag.IsOption(val.Type()) {
+		return p.marshalOption(val, finfo, startTemplate)
+	}
 
 	kind := val.Kind()
 	typ := val.Type()
@@ -561,7 +565,9 @@ func (p *printer) marshalValue(val reflect.Value, finfo *fieldInfo, startTemplat
 		return err
 	}
 
-	if val.Kind() == reflect.Struct {
+	if variants, ok := enumtag.Variants(typ); ok {
+		err = p.marshalEnum(val, variants)
+	} else if val.Kind() == reflect.Struct {
 		err = p.marshalStruct(tinfo, val)
 	} else {
 		s, b, err1 := p.marshalSimple(typ, val)

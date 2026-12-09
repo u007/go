@@ -17,13 +17,16 @@ type target struct {
 	//           Also, if we keep it, review consistency of description.
 	desc string
 	hint bool // if set, the target may be used as untyped composite literal hint before Go 1.28
+	// foreign is set if typ mentions the type parameters of a generic callee
+	// whose argument is being checked; they are not in scope at the argument.
+	foreign bool
 }
 
 // newTarget creates a new target for the given type and description.
 // The result is nil if typ is nil.
 func newTarget(typ Type, desc string) *target {
 	if typ != nil {
-		return &target{typ, desc, false}
+		return &target{typ: typ, desc: desc}
 	}
 	return nil
 }
@@ -31,7 +34,7 @@ func newTarget(typ Type, desc string) *target {
 // newHint is like newTarget but it marks the result as a hint.
 func newHint(typ Type, desc string) *target {
 	if typ != nil {
-		return &target{typ, desc, true}
+		return &target{typ: typ, desc: desc, hint: true}
 	}
 	return nil
 }

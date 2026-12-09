@@ -1,0 +1,468 @@
+diff --git a/golang.org/x/tools/go/analysis/unitchecker/unitchecker.go b/golang.org/x/tools/go/analysis/unitchecker/unitchecker.go
+index 5b1e3fb84c..95a389487b 100644
+--- a/golang.org/x/tools/go/analysis/unitchecker/unitchecker.go
++++ b/golang.org/x/tools/go/analysis/unitchecker/unitchecker.go
+@@ -80,11 +80,14 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	typeserrors "internal/types/errors"
++
+ 	"golang.org/x/tools/go/analysis"
+ 	"golang.org/x/tools/go/analysis/internal/analysisflags"
+ 	"golang.org/x/tools/internal/analysis/driverutil"
+ 	"golang.org/x/tools/internal/facts"
+ 	"golang.org/x/tools/internal/gcimporter"
++	"golang.org/x/tools/internal/typesinternal"
+ )
+ 
+ // A Config describes a compilation unit to be analyzed.
+@@ -111,6 +114,15 @@ type Config struct {
+ 	// the type checker permits.
+ 	GoVersion string
+ 
++	// Strict reports that every file of the unit is checked as if
++	// it carried a //go:strict directive.
++	Strict bool
++
++	// GoRoot, if set on a VetxOnly unit, is the GOROOT directory: the
++	// files of the unit below it are named "$GOROOT/..." in positions
++	// (as cmd/compile does), which fact files record for other units.
++	GoRoot string
++
+ 	// GoFiles are the names of the Go source files of the unit.
+ 	// They are parsed and type-checked, and are reported to each
+ 	// analyzer as Pass.Files. The list must not be empty.
+@@ -382,10 +394,22 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
+ 	// Load, parse, typecheck.
+ 	var files []*ast.File
+ 	for _, name := range cfg.GoFiles {
+-		f, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
++		var src any // nil: ParseFile reads the file
++		if cfg.VetxOnly && cfg.GoRoot != "" {
++			if rel, err := filepath.Rel(cfg.GoRoot, name); err == nil && filepath.IsLocal(rel) {
++				text, err := os.ReadFile(name)
++				if err != nil {
++					return nil, err
++				}
++				src = text
++				name = "$GOROOT/" + filepath.ToSlash(rel)
++			}
++		}
++		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		f.Strict = f.Strict || cfg.Strict && !f.NoStrict
+ 		files = append(files, f)
+ 	}
+ 
+@@ -419,6 +443,15 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
+ 		Importer:  importer,
+ 		Sizes:     types.SizesFor("gc", build.Default.GOARCH),
+ 		GoVersion: cfg.GoVersion,
++		// Print warnings of //go:strict files without failing; Check still
++		// returns the first error, which ends the run as before.
++		Error: func(err error) {
++			if terr, ok := err.(types.Error); ok && !cfg.VetxOnly {
++				if code, _, _, ok := typesinternal.ErrorCodeStartEnd(terr); ok && int(code) == int(typeserrors.NilWarning) {
++					fmt.Fprintf(os.Stderr, "%s\n", terr)
++				}
++			}
++		},
+ 	}
+ 	info := &types.Info{
+ 		Types:        make(map[ast.Expr]types.TypeAndValue),
+diff --git a/golang.org/x/tools/go/ast/edge/edge.go b/golang.org/x/tools/go/ast/edge/edge.go
+index 8dc4dd1502..120c6801fa 100644
+--- a/golang.org/x/tools/go/ast/edge/edge.go
++++ b/golang.org/x/tools/go/ast/edge/edge.go
+@@ -166,6 +166,11 @@ const (
+ 	ValueSpec_Type
+ 	ValueSpec_Values
+ 
++	// Enum support (Go 1.28 tagged enums).
++	EnumType_Variants
++	EnumVariant_Name
++	EnumVariant_Payload
++
+ 	maxKind
+ )
+ 
+@@ -215,6 +220,9 @@ var fieldInfos = [...]fieldInfo{
+ 	Ellipsis_Elt:          info[*ast.Ellipsis]("Elt"),
+ 	ExprStmt_X:            info[*ast.ExprStmt]("X"),
+ 	FieldList_List:        info[*ast.FieldList]("List"),
++	EnumType_Variants:     info[*ast.EnumType]("Variants"),
++	EnumVariant_Name:      info[*ast.EnumVariant]("Name"),
++	EnumVariant_Payload:   info[*ast.EnumVariant]("Payload"),
+ 	Field_Comment:         info[*ast.Field]("Comment"),
+ 	Field_Doc:             info[*ast.Field]("Doc"),
+ 	Field_Names:           info[*ast.Field]("Names"),
+diff --git a/golang.org/x/tools/go/ast/inspector/walk.go b/golang.org/x/tools/go/ast/inspector/walk.go
+index 5f1c93c8a7..f211048776 100644
+--- a/golang.org/x/tools/go/ast/inspector/walk.go
++++ b/golang.org/x/tools/go/ast/inspector/walk.go
+@@ -134,6 +134,15 @@ func walk(v *visitor, ek edge.Kind, index int, node ast.Node) {
+ 	case *ast.StructType:
+ 		walk(v, edge.StructType_Fields, -1, n.Fields)
+ 
++	case *ast.EnumType:
++		walkList(v, edge.EnumType_Variants, n.Variants)
++
++	case *ast.EnumVariant:
++		walk(v, edge.EnumVariant_Name, -1, n.Name)
++		for i, x := range n.Payload {
++			walk(v, edge.EnumVariant_Payload, i, x)
++		}
++
+ 	case *ast.FuncType:
+ 		if n.TypeParams != nil {
+ 			walk(v, edge.FuncType_TypeParams, -1, n.TypeParams)
+diff --git a/golang.org/x/tools/internal/gcimporter/bimport.go b/golang.org/x/tools/internal/gcimporter/bimport.go
+index 3fca56c09b..027ba7551c 100644
+--- a/golang.org/x/tools/internal/gcimporter/bimport.go
++++ b/golang.org/x/tools/internal/gcimporter/bimport.go
+@@ -34,16 +34,18 @@ type fileInfo struct {
+ 
+ const maxlines = 64 * 1024
+ 
+-func (s *fakeFileSet) pos(file string, line, column int) token.Pos {
+-	_ = column // TODO(mdempsky): Make use of column.
++// maxcols is the width of each fake line, so that a fake position keeps its
++// column (a column of maxcols or more is recorded as maxcols).
++const maxcols = 256
+ 
++func (s *fakeFileSet) pos(file string, line, column int) token.Pos {
+ 	// Since we don't know the set of needed file positions, we reserve maxlines
+ 	// positions per file. We delay calling token.File.SetLines until all
+ 	// positions have been calculated (by way of fakeFileSet.setLines), so that
+ 	// we can avoid setting unnecessary lines. See also golang/go#46586.
+ 	f := s.files[file]
+ 	if f == nil {
+-		f = &fileInfo{file: s.fset.AddFile(file, -1, maxlines)}
++		f = &fileInfo{file: s.fset.AddFile(file, -1, maxlines*maxcols)}
+ 		s.files[file] = f
+ 	}
+ 	if line > maxlines {
+@@ -53,15 +55,16 @@ func (s *fakeFileSet) pos(file string, line, column int) token.Pos {
+ 		f.lastline = line
+ 	}
+ 
+-	// Return a fake position assuming that f.file consists only of newlines.
+-	return token.Pos(f.file.Base() + line - 1)
++	// Return a fake position assuming that every line of f.file has maxcols bytes.
++	column = max(1, min(column, maxcols))
++	return token.Pos(f.file.Base() + (line-1)*maxcols + column - 1)
+ }
+ 
+ func (s *fakeFileSet) setLines() {
+ 	fakeLinesOnce.Do(func() {
+ 		fakeLines = make([]int, maxlines)
+ 		for i := range fakeLines {
+-			fakeLines[i] = i
++			fakeLines[i] = i * maxcols
+ 		}
+ 	})
+ 	for _, f := range s.files {
+diff --git a/golang.org/x/tools/internal/gcimporter/iexport.go b/golang.org/x/tools/internal/gcimporter/iexport.go
+index 9d7623b414..7fa50e6634 100644
+--- a/golang.org/x/tools/internal/gcimporter/iexport.go
++++ b/golang.org/x/tools/internal/gcimporter/iexport.go
+@@ -689,9 +689,12 @@ func (p *iexporter) doDecl(obj types.Object) {
+ 		}
+ 
+ 		// Function.
+-		if sig.TypeParams().Len() == 0 {
++		switch {
++		case sig.TypeParams().Len() == 0:
+ 			w.tag(funcTag)
+-		} else {
++		case types.IsStrict(sig):
++			w.tag(strictFuncTag) // only packages with strict generic functions use this tag
++		default:
+ 			w.tag(genericFuncTag)
+ 		}
+ 		w.pos(obj.Pos())
+@@ -706,6 +709,9 @@ func (p *iexporter) doDecl(obj types.Object) {
+ 			w.tparamList(obj.Name(), tparams, obj.Pkg())
+ 		}
+ 		w.signature(sig)
++		if w.p.version >= iexportVersionFuncFacts {
++			w.funcFacts(obj)
++		}
+ 
+ 	case *types.Const:
+ 		w.tag(constTag)
+@@ -803,6 +809,9 @@ func (p *iexporter) doDecl(obj types.Object) {
+ 			}
+ 			w.param(sig.Recv())
+ 			w.signature(sig)
++			if w.p.version >= iexportVersionFuncFacts {
++				w.funcFacts(m)
++			}
+ 		}
+ 
+ 	default:
+@@ -816,6 +825,17 @@ func (w *exportWriter) tag(tag byte) {
+ 	w.data.WriteByte(tag)
+ }
+ 
++// funcFacts writes the facts of fn and the positions of its dereferences (see
++// types.FuncFacts and types.FuncDerefs).
++func (w *exportWriter) funcFacts(fn *types.Func) {
++	w.uint64(types.FuncFacts(fn))
++	derefs := types.FuncDerefs(fn)
++	w.uint64(uint64(len(derefs)))
++	for _, pos := range derefs {
++		w.pos(pos)
++	}
++}
++
+ func (w *exportWriter) pos(pos token.Pos) {
+ 	if w.p.shallow {
+ 		w.posV2(pos)
+@@ -978,6 +998,9 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
+ 			w.p.trace("=> %s", t)
+ 		}()
+ 	}
++	if types.IsStrict(t) {
++		w.startType(strictType) // only packages with strict types use this tag
++	}
+ 	switch t := t.(type) {
+ 	case *types.Alias:
+ 		if targs := t.TypeArgs(); targs.Len() > 0 {
+diff --git a/golang.org/x/tools/internal/gcimporter/iimport.go b/golang.org/x/tools/internal/gcimporter/iimport.go
+index df11568aee..869ad7e2ff 100644
+--- a/golang.org/x/tools/internal/gcimporter/iimport.go
++++ b/golang.org/x/tools/internal/gcimporter/iimport.go
+@@ -45,9 +45,10 @@ const (
+ 	iexportVersionGenerics       = 2
+ 	iexportVersionGenericMethods = 3
+ 	iexportVersionRationalFloats = 4 // allow float constants to be represented as multiprecision rationals
+-	iexportVersion               = iexportVersionRationalFloats
++	iexportVersionFuncFacts      = 5 // function facts for //go:strict files (see types.FuncFacts); vet fact files and go list -export
++	iexportVersion               = iexportVersionFuncFacts
+ 
+-	iexportVersionCurrent = 4
++	iexportVersionCurrent = 5
+ )
+ 
+ type ident struct {
+@@ -86,6 +87,7 @@ const (
+ 	instanceType
+ 	unionType
+ 	aliasType
++	strictType // prefix: the pointer, signature, or interface type that follows was written in a //go:strict file
+ )
+ 
+ // Object tags
+@@ -93,6 +95,7 @@ const (
+ 	varTag          = 'V'
+ 	funcTag         = 'F'
+ 	genericFuncTag  = 'G'
++	strictFuncTag   = 'S' // a generic function declared in a //go:strict file
+ 	constTag        = 'C'
+ 	aliasTag        = 'A'
+ 	genericAliasTag = 'B'
+@@ -171,11 +174,11 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
+ 
+ 	version = int64(r.uint64())
+ 	switch version {
+-	case iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
++	case iexportVersionFuncFacts, iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
+ 		// known version
+ 	default:
+ 		// unknown version
+-		if version > iexportVersionRationalFloats {
++		if version > iexportVersionFuncFacts {
+ 			errorf("unstable iexport format version %d, just rebuild compiler and std library", version)
+ 		} else {
+ 			errorf("unknown iexport format version %d", version)
+@@ -564,13 +567,20 @@ func (r *importReader) obj(pkg *types.Package, name string) {
+ 
+ 		r.declare(types.NewConst(pos, pkg, name, typ, val))
+ 
+-	case funcTag, genericFuncTag:
++	case funcTag, genericFuncTag, strictFuncTag:
+ 		var tparams []*types.TypeParam
+-		if tag == genericFuncTag {
++		if tag != funcTag {
+ 			tparams = r.tparamList()
+ 		}
+ 		sig := r.signature(pkg, nil, nil, tparams)
+-		r.declare(types.NewFunc(pos, pkg, name, sig))
++		if tag == strictFuncTag {
++			types.MarkStrict(sig)
++		}
++		fn := types.NewFunc(pos, pkg, name, sig)
++		if r.p.version >= iexportVersionFuncFacts {
++			r.funcFacts(fn)
++		}
++		r.declare(fn)
+ 
+ 	case typeTag, genericTypeTag:
+ 		// Types can be recursive. We need to setup a stub
+@@ -619,7 +629,11 @@ func (r *importReader) obj(pkg *types.Package, name string) {
+ 					}
+ 				}
+ 				msig := r.signature(pkg, recv, rparams, tpars)
+-				named.AddMethod(types.NewFunc(mpos, pkg, mname, msig))
++				m := types.NewFunc(mpos, pkg, mname, msig)
++				if r.p.version >= iexportVersionFuncFacts {
++					r.funcFacts(m)
++				}
++				named.AddMethod(m)
+ 			}
+ 		}
+ 
+@@ -836,6 +850,17 @@ func (r *importReader) qualifiedIdent() (*types.Package, string) {
+ 	return pkg, name
+ }
+ 
++// funcFacts reads the facts of fn and the positions of its dereferences (see
++// types.FuncFacts and types.FuncDerefs).
++func (r *importReader) funcFacts(fn *types.Func) {
++	facts := r.uint64()
++	derefs := make([]token.Pos, r.uint64())
++	for i := range derefs {
++		derefs[i] = r.pos()
++	}
++	types.SetFuncFacts(fn, facts, derefs)
++}
++
+ func (r *importReader) pos() token.Pos {
+ 	if r.p.shallow {
+ 		// precise offsets are encoded only in shallow mode
+@@ -917,6 +942,10 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
+ 		pkg, name := r.qualifiedIdent()
+ 		r.p.doDecl(pkg, name)
+ 		return pkg.Scope().Lookup(name).(*types.TypeName).Type()
++	case strictType:
++		t := r.doType(base)
++		types.MarkStrict(t)
++		return t
+ 	case pointerType:
+ 		return types.NewPointer(r.typ())
+ 	case sliceType:
+diff --git a/golang.org/x/tools/internal/gcimporter/predeclared.go b/golang.org/x/tools/internal/gcimporter/predeclared.go
+index a8bfa875fe..c035bf5df2 100644
+--- a/golang.org/x/tools/internal/gcimporter/predeclared.go
++++ b/golang.org/x/tools/internal/gcimporter/predeclared.go
+@@ -72,8 +72,10 @@ func predeclared() []types.Type {
+ 		// invalid type
+ 		types.Typ[types.Invalid], // only appears in packages with errors
+ 
+-		// used internally by gc; never used by this package or in .a files
+-		anyType{},
++		// Option[T], the predeclared generic enum; instances refer to it.
++		// It takes the slot of gc's internal any type, which no export data
++		// uses: the table is full (predeclReserved).
++		types.Universe.Lookup("Option").Type(),
+ 
+ 		// comparable
+ 		types.Universe.Lookup("comparable").Type(),
+@@ -85,8 +87,3 @@ func predeclared() []types.Type {
+ 	predecl[anyt] = decls
+ 	return decls
+ }
+-
+-type anyType struct{}
+-
+-func (t anyType) Underlying() types.Type { return t }
+-func (t anyType) String() string         { return "any" }
+diff --git a/golang.org/x/tools/internal/gcimporter/ureader.go b/golang.org/x/tools/internal/gcimporter/ureader.go
+index 09e833ce53..5360e0b318 100644
+--- a/golang.org/x/tools/internal/gcimporter/ureader.go
++++ b/golang.org/x/tools/internal/gcimporter/ureader.go
+@@ -207,6 +207,17 @@ func (r *reader) pos() token.Pos {
+ 	return r.p.fake.pos(posBase, int(line), int(col))
+ }
+ 
++// funcFacts reads the facts of fn and the positions of its dereferences (see
++// types.FuncFacts and types.FuncDerefs).
++func (r *reader) funcFacts(fn *types.Func) {
++	facts := r.Uint64()
++	derefs := make([]token.Pos, r.Len())
++	for i := range derefs {
++		derefs[i] = r.pos()
++	}
++	types.SetFuncFacts(fn, facts, derefs)
++}
++
+ func (r *reader) posBase() string {
+ 	return r.p.posBaseIdx(r.Reloc(pkgbits.RelocPosBase))
+ }
+@@ -370,6 +381,10 @@ func (r *reader) doTyp() (res types.Type) {
+ 		return types.NewChan(dir, r.typ())
+ 	case pkgbits.TypeMap:
+ 		return types.NewMap(r.typ(), r.typ())
++	case pkgbits.TypeStrict:
++		t := r.doTyp()
++		types.MarkStrict(t)
++		return t
+ 	case pkgbits.TypePointer:
+ 		return types.NewPointer(r.typ())
+ 	case pkgbits.TypeSignature:
+@@ -567,7 +582,13 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
+ 			}
+ 			tparams := r.typeParamNames(false)
+ 			sig := r.signature(nil, nil, tparams)
+-			declare(types.NewFunc(pos, objPkg, objName, sig))
++			_ = r.pos() // declaration
++			if r.Bool() {
++				types.MarkStrict(sig)
++			}
++			fn := types.NewFunc(pos, objPkg, objName, sig)
++			r.funcFacts(fn)
++			declare(fn)
+ 
+ 		case pkgbits.ObjType:
+ 			pos := r.pos()
+@@ -644,7 +665,8 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
+ 				var methods []indexedMethod
+ 
+ 				// ordinary methods
+-				for range r.Len() {
++				ordinary := r.Len()
++				for range ordinary {
+ 					idx, m := r.method()
+ 					methods = append(methods, indexedMethod{idx, m})
+ 				}
+@@ -670,9 +692,23 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
+ 					}
+ 					tparams := r.typeParamNames(false)
+ 					sig := r.signature(recv, rtparams, tparams)
++					fn := types.NewFunc(pos, pkg, name, sig)
++					// The rest of the record, as for a function: the declaration,
++					// whether its file is strict, and its facts.
++					_ = r.pos()
++					if r.Bool() {
++						types.MarkStrict(sig)
++					}
++					r.funcFacts(fn)
+ 
+ 					pr.retireReader(r)
+-					methods = append(methods, indexedMethod{methodIdx, types.NewFunc(pos, pkg, name, sig)})
++					methods = append(methods, indexedMethod{methodIdx, fn})
++				}
++
++				// Last: the facts of the ordinary methods, which come first
++				// (see types.FuncFacts).
++				for i := range ordinary {
++					r.funcFacts(methods[i].fn)
+ 				}
+ 
+ 				if r.Version().Has(pkgbits.PreserveMethodOrder) {
+diff --git a/golang.org/x/tools/internal/pkgbits/codes.go b/golang.org/x/tools/internal/pkgbits/codes.go
+index 21f44d9656..9cc4a083d1 100644
+--- a/golang.org/x/tools/internal/pkgbits/codes.go
++++ b/golang.org/x/tools/internal/pkgbits/codes.go
+@@ -58,6 +58,7 @@ const (
+ 	TypeInterface
+ 	TypeUnion
+ 	TypeTypeParam
++	TypeStrict // prefix: the pointer, function, or interface type that follows was written in a //go:strict file
+ )
+ 
+ // A CodeObj distinguishes among go/types.Object encodings.
